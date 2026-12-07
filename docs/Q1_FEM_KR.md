@@ -1,14 +1,10 @@
-# Q1 사각형 FEM: 구현과 7개 PDE family의 수학적 이산화
+# Q1 quadrilateral finite elements for the seven diffusion problem families
 
-이 문서는 `cnn-prolongation-bamg-energy-teacher`의 선택 가능한 Q1 이산화를 설명한다.
-기존 삼각형 P1 경로는 기본값으로 유지한다. Q1은 PDE나 계수장의 정의를
-바꾸지 않고, 가장 미세한 격자의 형상함수와 요소 적분을 바꾼다.
-Q1 추가 자체가 multigrid의 수렴 속도 또는 NN의 우위를 보장하지는 않는다.
+This document describes the optional Q1 discretization on `cnn-prolongation-bamg-energy-teacher`. The default discretization for the underlying solver is triangular P1. Selecting Q1 changes the shape functions and element integration on the finest grid. The PDE and coefficient fields are the same. Its effect on multigrid convergence and on the relative performance of the neural network must be measured.
 
-## 1. 선택 방법과 구현 위치
+## 1. Selecting Q1 and locating the implementation
 
-현재 BAMG + energy teacher와 Weight CNN 연구는 설정 파일의 `"discretization": "q1"`로 Q1 사각형 요소를 선택한다.
-고정된 보간 연결에서 시작하는 소규모 BAMG 실험은 아래 명령으로 실행한다.
+The BAMG + energy teacher and Weight CNN studies select Q1 quadrilaterals with `"discretization": "q1"` in the configuration file. To run the small BAMG experiment with fixed interpolation connections, use the following command.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py run \
@@ -16,9 +12,9 @@ python scripts/run_v6_7_bamg_study.py run \
   --output artifacts/bamg_compact_smoke_q1
 ```
 
-CNN 학습에 쓰는 source study와 수치 teacher 비교를 준비하는 순서는 [연구 실행 안내](../README_KR.md)에 있다.
+The [study guide](../README.md) gives the steps for preparing the source study and the numerical teacher comparison used for CNN training.
 
-Python에서 기본 문제를 직접 만드는 예:
+The following example assembles a problem directly in Python.
 
 ```python
 from adaptive_mg.pde import DiffusionCase, assemble_problem
@@ -29,22 +25,19 @@ A, b, u_star = assemble_problem(case)
 assert A.shape == (31**2, 31**2)
 ```
 
-7개 family의 연구 계획은
-`make_research_plan(discretization="q1")`로 만든다. 선택 정보는 계획·split·case에
-전파되어 나중에 같은 행렬을 복원할 때도 사용된다.
+Use `make_research_plan(discretization="q1")` to create a research plan for all seven families. The plan, splits and individual cases all record the discretization so that the same matrix can be reconstructed later.
 
-| 역할 | 코드 |
+| Implementation | Source |
 |---|---|
-| Q1 형상함수·Gauss 적분·벡터화 조립 | `src/adaptive_mg/pde.py` |
-| P1/Q1 공통 기본 계수장 | `diffusion_tensor`, `DiffusionCase` |
-| 매끄러운 가변계수의 P1/Q1 조립 | `src/adaptive_mg/v67/data.py` |
-| 7개 family·OOD·seed·행렬/RHS 재구성 | `src/adaptive_mg/v67/research_data.py` |
-| Bilinear prolongation 가중치 | `src/adaptive_mg/transfer.py` |
+| Q1 shape functions, Gauss quadrature and vectorized assembly | `src/adaptive_mg/pde.py` |
+| Base coefficient fields shared by P1 and Q1 | `diffusion_tensor`, `DiffusionCase` |
+| P1 and Q1 assembly for smooth variable coefficients | `src/adaptive_mg/v67/data.py` |
+| Seven families, out-of-distribution (OOD) cases, seeds, and matrix and right-hand-side reconstruction | `src/adaptive_mg/v67/research_data.py` |
+| Bilinear prolongation weights | `src/adaptive_mg/transfer.py` |
 
-## 2. 공통 연속 문제와 약형
+## 2. Continuous problem and weak form
 
-7개 family는 서로 다른 종류의 지배방정식 7개가 아니다. 다음 스칼라
-타원형 확산 방정식에서 확산 텐서장 \(K(x,y)\)가 달라지는 문제군이다.
+All seven families share one scalar elliptic diffusion equation. Each family specifies a different diffusion tensor field \(K(x,y)\).
 
 \[
 \Omega=(0,1)^2,\qquad
@@ -52,11 +45,9 @@ assert A.shape == (31**2, 31**2)
 \qquad u=0\quad\text{on }\partial\Omega.
 \]
 
-여기서 \(u\)는 스칼라이지만 \(K\)는 대칭 양의 정부호인 \(2\times2\) 텐서다.
-유체의 Navier–Stokes 방정식이나 시간 적분을 직접 푸는 것은 아니다.
-예를 들어 `channel`도 높은 확산계수를 가진 띠 모양 영역을 뜻한다.
+Here \(u\) is a scalar and \(K\) is a symmetric positive-definite (SPD) \(2\times2\) tensor. The solver computes a steady diffusion solution. It includes neither the Navier–Stokes equations nor time integration. For example, `channel` denotes a band of material with a high diffusion coefficient.
 
-\(v\in H_0^1(\Omega)\)를 곱하고 부분적분하면, \(v=0\)이므로 경계항이 사라져
+Multiply the equation by a test function \(v\in H_0^1(\Omega)\) and integrate by parts. Since \(v=0\) on the boundary, the boundary term vanishes and the weak form becomes
 
 \[
 \boxed{
@@ -66,58 +57,51 @@ assert A.shape == (31**2, 31**2)
 }
 \]
 
-가 된다. 대칭 이차형식은
+The associated symmetric bilinear form is
 
 \[
 a(u,v)=\int_\Omega (\nabla v)^T K\nabla u\,d\Omega
 \]
 
-이다. Q1 FEM은 유한차원 공간 \(V_h\subset H_0^1(\Omega)\)에서 이 조건을
-만족하도록 미지의 절점값을 구한다.
+Q1 FEM determines the unknown nodal values by imposing this weak equation for all test functions in a finite-dimensional space \(V_h\subset H_0^1(\Omega)\).
 
-## 3. 격자와 자유도
+## 3. Grid and degrees of freedom
 
-`n`은 한 방향의 **내부 절점 수**다. 간격과 전체 격자점은
+`n` counts the **interior nodes per coordinate direction**. The spacing and grid coordinates are
 
 \[
 h=\frac1{n+1},\qquad
 (x_i,y_j)=(ih,jh),\quad i,j=0,\ldots,n+1.
 \]
 
-따라서 전체 절점은 \((n+2)^2\)개, 사각 요소는 \((n+1)^2\)개,
-Dirichlet 경계값을 제거한 미지수는 \(n^2\)개다.
-P1은 사각형 하나를 삼각형 2개로 나누지만 Q1은 사각형 1개로 사용한다.
-절점 위치와 미지수 수는 같다.
+The grid contains \((n+2)^2\) nodes and \((n+1)^2\) square cells. Eliminating the prescribed Dirichlet values leaves \(n^2\) unknowns. P1 splits each square into two triangles. Q1 uses the entire square as a single element. Both have the same nodal locations and number of unknowns.
 
-한 요소는
+An element occupies
 
 \[
 E_{ij}=[ih,(i+1)h]\times[jh,(j+1)h]
 \]
 
-이고, 국소 꼭짓점 순서는 반시계 방향이다.
+and its local vertices are numbered counterclockwise.
 
-| 국소 번호 | 전체 격자 좌표 | 참조좌표 |
+| Local node | Global grid indices | Reference coordinates |
 |---|---|---|
 | 1 | \((i,j)\) | \((0,0)\) |
 | 2 | \((i+1,j)\) | \((1,0)\) |
 | 3 | \((i+1,j+1)\) | \((1,1)\) |
 | 4 | \((i,j+1)\) | \((0,1)\) |
 
-코드의 내부 절점 인덱스는 0부터 시작하는
+The code assigns interior nodes the zero-based index
 
 \[
 I(i,j)=(i-1)n+(j-1),\qquad 1\le i,j\le n
 \]
 
-이다. 즉 `meshgrid(..., indexing="ij")`와 `ravel()`의 순서에 맞춰
-두 번째 좌표 \(j\)가 먼저 변한다. 시각화에서 어느 축을 수평으로 놓는지와
-행렬의 평탄화 순서는 구별해야 한다.
+The second coordinate \(j\) varies fastest, as in `meshgrid(..., indexing="ij")` followed by `ravel()`. This indexing convention is independent of which coordinate a plot displays horizontally.
 
-## 4. Q1 형상함수: 평균 한 개로 요소를 대체하지 않는다
+## 4. Q1 shape functions and interpolation inside an element
 
-참조 사각형 \(\widehat E=[0,1]^2\)의 좌표를 \((\xi,\eta)\)라고 하자.
-Q1의 네 형상함수는
+Let \((\xi,\eta)\) denote coordinates on the reference square \(\widehat E=[0,1]^2\). Its four Q1 shape functions are
 
 \[
 \begin{aligned}
@@ -126,33 +110,27 @@ N_3&=\xi\eta,&N_4&=(1-\xi)\eta.
 \end{aligned}
 \]
 
-네 꼭짓점의 미지수를 \(U_1,\ldots,U_4\)라 하면 요소 내부의 근사해는
+With nodal unknowns \(U_1,\ldots,U_4\) at the vertices, the approximate solution inside the element is
 
 \[
 \boxed{u_h|_E(\xi,\eta)=\sum_{a=1}^4 U_aN_a(\xi,\eta)}.
 \]
 
-이는 \(\alpha+\beta\xi+\gamma\eta+\delta\xi\eta\) 꼴이다.
-Q1의 1은 각 좌표 방향에서 1차라는 뜻이며, 총차수가 1이라는 뜻은 아니다.
-\(\xi\eta\) 항을 포함하지만 Q2는 아니다.
+The interpolant has the form \(\alpha+\beta\xi+\gamma\eta+\delta\xi\eta\). The 1 in Q1 denotes degree at most one in each coordinate. The product \(\xi\eta\) has total degree two and belongs to Q1. Q2 would also allow quadratic dependence on either coordinate.
 
-오직 중심에서만 \(N_a(1/2,1/2)=1/4\)이므로
+Only at the center do all four weights equal \(N_a(1/2,1/2)=1/4\), giving
 
 \[
 u_h(1/2,1/2)=\frac{U_1+U_2+U_3+U_4}{4}.
 \]
 
-요소 전체를 이 평균값으로 놓고 푸는 것이 아니다. 형상함수는 위치마다
-달라지며, 행렬을 조립할 때도 형상함수의 **기울기**가 들어간다.
+This average gives the value at one point. Across the element the shape functions vary with position, and the stiffness matrix uses their **gradients**.
 
-예를 들어 \((U_1,U_2,U_3,U_4)=(0,0,1,0)\)이면
-\(u_h=\xi\eta\), 중심값은 \(1/4\), 기울기는
-\((\partial_\xi u_h,\partial_\eta u_h)=(\eta,\xi)\)이다.
-값과 기울기는 요소 내부에서 계속 변한다.
+For example, \((U_1,U_2,U_3,U_4)=(0,0,1,0)\) gives \(u_h=\xi\eta\). The value at the center is \(1/4\), and the reference gradient is \((\partial_\xi u_h,\partial_\eta u_h)=(\eta,\xi)\). Both the value and the gradient vary across the element.
 
-## 5. 좌표 변환, Jacobian, 기울기
+## 5. Coordinate map, Jacobian and gradients
 
-현재 코드는 축에 정렬된 정사각형을 사용한다. 일반 직사각형까지 나타내면
+The implementation uses axis-aligned squares. For a general axis-aligned rectangle the coordinate map and Jacobian are
 
 \[
 x=x_0+h_x\xi,\qquad y=y_0+h_y\eta,
@@ -161,7 +139,7 @@ J=\begin{bmatrix}h_x&0\\0&h_y\end{bmatrix},
 \qquad |\det J|=h_xh_y.
 \]
 
-실제 구현에서는 \(h_x=h_y=h\)이다. 참조 기울기는
+In this implementation \(h_x=h_y=h\). The reference gradients are
 
 \[
 \begin{array}{c|cc}
@@ -173,7 +151,7 @@ a&\partial_\xi N_a&\partial_\eta N_a\\\hline
 \end{array}
 \]
 
-이며, 물리좌표의 기울기는 연쇄법칙으로
+The chain rule gives the gradients in physical coordinates:
 
 \[
 \nabla_xN_a=J^{-T}\widehat\nabla N_a
@@ -182,7 +160,7 @@ h_x^{-1}\partial_\xi N_a\\h_y^{-1}\partial_\eta N_a
 \end{bmatrix}.
 \]
 
-요소 강성행렬의 원래 정의는
+The definition of the element stiffness matrix is
 
 \[
 \boxed{
@@ -194,15 +172,11 @@ h_xh_y\,d\xi\,d\eta
 }.
 \]
 
-정사각형에서는 두 기울기의 \(1/h\)와 면적의 \(h^2\)가 상쇄된다.
-그래서 2차원 stiffness의 일정 계수 요소행렬에 \(h^{-2}\)가 남지 않는다.
-유한차분의 강형식 행렬과 FEM stiffness를 비교할 때 주의할 부분이다.
-FEM의 우변은 본래 면적 적분을 포함하며, 이 저장소의 제조 우변은 뒤에서
-설명하는 \(b=AU_*\) 방식이다.
+On a square, the factor \(1/h\) from each physical gradient cancels the area factor \(h^2\). Thus a two-dimensional constant-coefficient FEM stiffness matrix has no remaining \(h^{-2}\) factor. This scaling matters when comparing the stiffness matrix with a strong-form finite-difference matrix. The FEM right-hand side normally includes an area integral. The manufactured right-hand side used here is \(b=AU_*\), as described in Section 12.
 
-## 6. 실제 구현: 사각형당 2×2 Gauss 적분
+## 6. Element assembly with 2×2 Gauss quadrature
 
-단위 구간의 두 Gauss점과 가중치는
+The two Gauss points and their weights on the unit interval are
 
 \[
 \xi_- =\frac12\left(1-\frac1{\sqrt3}\right),\qquad
@@ -210,15 +184,14 @@ FEM의 우변은 본래 면적 적분을 포함하며, 이 저장소의 제조 �
 \qquad w_-=w_+=\frac12.
 \]
 
-텐서곱으로 사각형 내부의 네 점
+Their tensor product yields four points inside the square:
 
 \[
 (\xi_-,\xi_-),\ (\xi_+,\xi_-),\
 (\xi_+,\xi_+),\ (\xi_-,\xi_+)
 \]
 
-을 사용하며 각 가중치는 \(w_q=1/4\)다. 요소마다 각 점의 물리좌표에서
-\(K_q=K(x_q,y_q)\)를 평가한다. 구현하는 이산 행렬은
+Each point has weight \(w_q=1/4\). For each element, the implementation evaluates \(K_q=K(x_q,y_q)\) at the physical coordinates of each point. The discrete element matrix is
 
 \[
 \boxed{
@@ -231,26 +204,19 @@ K_q\widehat\nabla N_b(\xi_q,\eta_q)
 }.
 \]
 
-벡터화 구현은 같은 Gauss점의 계수 평가를 여러 요소에 대해 한꺼번에
-수행한다. 수학적으로는 위의 합과 동일하며, scalar reference 조립 경로도 있다.
+The vectorized implementation evaluates the coefficient at the same reference Gauss point across many elements at once. It computes the sum above. A scalar reference implementation provides an independent assembly path.
 
-일정 텐서 \(K\)에서는 integrand의 각 좌표별 차수가 2 이하이므로
-2점 Gauss 적분의 3차 다항식 정확성으로 요소행렬을 정확히 적분한다.
-매끄러운 가변계수나 요소 내부를 가르는 불연속 계수에서는 일반적으로
-근사 적분이다.
+For a constant tensor \(K\), the integrand has degree at most two in each coordinate. Two-point Gauss quadrature is exact through degree three in each coordinate, so it integrates the element matrix exactly. For smoothly varying coefficients or a coefficient jump inside an element, the quadrature is generally approximate.
 
-중심 한 점만 사용하는 Q1 reduced integration은 채택하지 않는다.
-예를 들어 \(u_h=(\xi-1/2)(\eta-1/2)\)는 0이 아닌 함수인데 중심에서
-기울기가 0이다. 중심 한 점 에너지 평가만으로는 이런 모드를 놓칠 수 있다.
-네 Gauss점은 이를 구별한다.
+The implementation uses all four points. To see the limitation of one-point reduced integration, consider \(u_h=(\xi-1/2)(\eta-1/2)\). This function has zero gradient at the center even though it is nonzero elsewhere. An energy evaluation at the center alone would miss this mode. The four Gauss points detect it.
 
-## 7. 일정 텐서의 요소행렬을 전개하면
+## 7. Closed-form element matrix for a constant tensor
 
 \[
 K=\begin{bmatrix}k_{xx}&k_{xy}\\k_{xy}&k_{yy}\end{bmatrix}
 \]
 
-가 요소 내 일정하면, 정사각형에서
+If the tensor above is constant within a square element, its matrix is
 
 \[
 A^E=k_{xx}M_x+k_{yy}M_y+k_{xy}M_{xy},
@@ -271,15 +237,13 @@ M_{xy}=\frac12\begin{bmatrix}
 \end{bmatrix}.
 \]
 
-이는 각각
+The entries of the three matrices are, respectively,
 \(\int\partial_\xi N_a\partial_\xi N_b\),
 \(\int\partial_\eta N_a\partial_\eta N_b\),
 \(\int(\partial_\xi N_a\partial_\eta N_b+
-\partial_\eta N_a\partial_\xi N_b)\)의 값이다.
-직사각형에서는 \(M_x\)에 \(h_y/h_x\), \(M_y\)에 \(h_x/h_y\)가 곱해지고
-\(M_{xy}\)는 그대로다. 현재 square-grid 구현은 이 비율이 모두 1이다.
+\partial_\eta N_a\partial_\xi N_b)\), with all integrals taken on the reference square. On a rectangle, \(M_x\) is multiplied by \(h_y/h_x\) and \(M_y\) by \(h_x/h_y\). The multiplier on \(M_{xy}\) is one. Both aspect ratios are one on the square grid used here.
 
-특히 \(K=I\)이면
+For \(K=I\), this simplifies to
 
 \[
 \boxed{A^E=\frac16\begin{bmatrix}
@@ -287,12 +251,11 @@ M_{xy}=\frac12\begin{bmatrix}
 \end{bmatrix}}.
 \]
 
-이 행렬은 단일 요소의 상수 모드 때문에 양의 준정부호다.
-전체 mesh에 조립하고 0 Dirichlet 조건을 적용한 내부 행렬이 양의 정부호가 된다.
+This single-element matrix is positive semidefinite because the constant mode has zero energy. Assembling the global mesh and imposing homogeneous Dirichlet conditions makes the interior matrix positive definite.
 
-## 8. 7개 family의 확산 텐서와 실제 Gauss점 평가
+## 8. Diffusion tensors and Gauss-point evaluation for the seven families
 
-공통 기본 텐서를
+Define the common base tensor by
 
 \[
 R_\theta=\begin{bmatrix}\cos\theta&-\sin\theta\\
@@ -301,7 +264,7 @@ D_{\epsilon,\theta}=R_\theta
 \begin{bmatrix}1&0\\0&\epsilon\end{bmatrix}R_\theta^T
 \]
 
-라고 놓자. 성분별로는
+Its components are
 
 \[
 D_{\epsilon,\theta}=
@@ -311,55 +274,46 @@ D_{\epsilon,\theta}=
 \end{bmatrix}.
 \]
 
-고유값은 1과 \(\epsilon>0\), 강한 확산 방향은
-\((\cos\theta,\sin\theta)^T\)다. 이하 `contrast`를 \(c>0\)라 쓴다.
-생성된 행렬에는 나중에 양의 전체 scale \(s\)도 곱해진다.
+The eigenvalues are \(1\) and \(\epsilon>0\). For the anisotropic cases considered here, the direction of stronger diffusion is \((\cos\theta,\sin\theta)^T\). Below, \(c>0\) denotes `contrast`. A positive global scale \(s\) multiplies the assembled matrix.
 
-### 8.1 `near_isotropic`: 거의 등방성인 일정 계수
+### 8.1 `near_isotropic` — nearly isotropic, constant coefficients
 
 \[
 K(x,y)=D_{\epsilon,\theta},\qquad
 \epsilon\sim U(0.8,1),\quad c=1.
 \]
 
-모든 요소·모든 Gauss점에서 같은 텐서를 사용한다. 따라서 7절의 닫힌 식과
-Gauss 조립이 일치한다. \(\epsilon=1\)인 극한은 \(K=I\)이며 각도에
-무관하다. 실제 무작위 표본은 보통 정확한 Poisson이 아니라 약한 비등방성이다.
+Every Gauss point in every element has the same tensor, so Gauss assembly agrees with the closed form in Section 7. At \(\epsilon=1\), \(K=I\) for every angle. A random draw generally produces weak anisotropy. The exact Poisson operator occurs at the isotropic limit.
 
-### 8.2 `aligned_anisotropy`: 격자축에 정렬된 일정 비등방성
+### 8.2 `aligned_anisotropy` — constant anisotropy aligned with the grid
 
 \[
 K=D_{\epsilon,\theta},\qquad\theta\in\{0^\circ,90^\circ\},\quad c=1.
 \]
 
-\(\theta=0\)이면 \(K=\operatorname{diag}(1,\epsilon)\),
-\(\theta=90^\circ\)이면 \(K=\operatorname{diag}(\epsilon,1)\)이다.
-따라서 \(\theta=0\)의 요소행렬은
+At \(\theta=0\), \(K=\operatorname{diag}(1,\epsilon)\). At \(\theta=90^\circ\), \(K=\operatorname{diag}(\epsilon,1)\). For \(\theta=0\), the element matrix is therefore
 
 \[
 A^E=M_x+\epsilon M_y.
 \]
 
-연속 강형식은 \(-u_{xx}-\epsilon u_{yy}=f\)이고,
-90도에서는 두 좌표의 역할이 바뀐다.
+The continuous strong form is \(-u_{xx}-\epsilon u_{yy}=f\). The two coordinates exchange roles at 90 degrees.
 
-### 8.3 `rotated_anisotropy`: 회전된 일정 비등방성
+### 8.3 `rotated_anisotropy` — rotated, constant anisotropy
 
 \[
 K=D_{\epsilon,\theta},\qquad c=1.
 \]
 
-일정 계수이므로 강형식을 전개할 수 있다.
+The constant coefficients give the expanded strong form
 
 \[
 -k_{xx}u_{xx}-2k_{xy}u_{xy}-k_{yy}u_{yy}=f.
 \]
 
-Q1은 별도의 \(u_{xy}\) 유한차분 공식을 넣지 않는다.
-약형의 \(k_{xy}(N_{a,x}N_{b,y}+N_{a,y}N_{b,x})\) 항을 적분하여
-교차방향 결합을 자동으로 행렬에 넣는다.
+Integrating \(k_{xy}(N_{a,x}N_{b,y}+N_{a,y}N_{b,x})\) in the weak form produces the cross-directional matrix entries. Q1 needs no separate finite-difference formula for \(u_{xy}\).
 
-예를 들어 \(\epsilon=10^{-3},\theta=45^\circ\)이면
+For example, \(\epsilon=10^{-3},\theta=45^\circ\) gives
 
 \[
 K=\begin{bmatrix}0.5005&0.4995\\0.4995&0.5005\end{bmatrix},
@@ -367,19 +321,17 @@ K=\begin{bmatrix}0.5005&0.4995\\0.4995&0.5005\end{bmatrix},
 A^E=0.5005(M_x+M_y)+0.4995M_{xy}.
 \]
 
-Q1에서는 사각 요소를 임의의 대각선으로 나누지 않는다.
-따라서 P1 삼각분할의 대각선 선택에 따른 효과는 제거되지만,
-사각 격자의 축 방향에 대한 수치적 의존성까지 제거되는 것은 아니다.
+Q1 uses each quadrilateral whole, eliminating the diagonal choice present in P1 triangulation. The orientation of the square grid can still affect the numerical solution.
 
-### 8.4 `local_patch`: 국소 사각형 고대비 영역
+### 8.4 `local_patch` — a rectangular region of high contrast
 
-패치 영역을
+Define the patch as
 
 \[
 \mathcal P=[x_{\min},x_{\max}]\times[y_{\min},y_{\max}]
 \]
 
-라고 하면
+The coefficient field is
 
 \[
 \boxed{K(x,y)=\begin{cases}
@@ -388,13 +340,9 @@ I,&(x,y)\notin\mathcal P.
 \end{cases}}
 \]
 
-내부는 단순히 스칼라 계수만 큰 등방 영역이 아니라 회전 비등방 텐서이고,
-외부는 \(I\)다. 내부 고유값은 \(c,c\epsilon\)이므로
-`contrast=c`가 모든 방향에서 외부보다 정확히 \(c\)배 강하다는 뜻은 아니다.
-예를 들어 \(c=100,\epsilon=10^{-3}\)이면 내부 고유값은 100과 0.1이다.
+Inside the patch, the coefficient is a scaled, rotated anisotropic tensor. Outside, it is \(I\). The eigenvalues inside are \(c,c\epsilon\), so `contrast=c` scales the stronger principal direction by \(c\) relative to the exterior. In the weaker direction the factor is \(c\epsilon\). For example, \(c=100,\epsilon=10^{-3}\) gives interior eigenvalues of 100 and 0.1.
 
-각 Gauss점의 membership을 판정하고 해당 텐서를 넣는다.
-\(\chi_q=1_{\mathcal P}(x_q,y_q)\)라 하면
+The assembler chooses the tensor according to whether each Gauss point lies inside the patch. Write \(\chi_q=1_{\mathcal P}(x_q,y_q)\). Then
 
 \[
 \widetilde A^E_{ab}=\frac14\sum_q
@@ -403,36 +351,31 @@ I,&(x,y)\notin\mathcal P.
 \widehat\nabla N_b(q).
 \]
 
-패치 안에 완전히 들어간 요소는 \(cA^E(D)\), 완전히 바깥 요소는
-\(A^E(I)\)이다. 경계가 요소를 가르면 네 점에서 서로 다른 텐서가 선택될 수
-있다. 이 경우 정확한 면적분과의 일치는 일반적으로 보장하지 않는다.
+An element entirely inside the patch has matrix \(cA^E(D)\). An element entirely outside has \(A^E(I)\). When the boundary cuts an element, its Gauss points may see different tensors. In that case the four-point sum need not equal the exact area integral.
 
-### 8.5 `checkerboard`: 번갈아 배치되는 고대비 블록
+### 8.5 `checkerboard` — alternating high-contrast blocks
 
-방향별 블록 수를 \(m=\texttt{checker_cells}\)라 하고
+Let \(m=\texttt{checker_cells}\) be the number of blocks in each direction, and define
 
 \[
 p(x)=\min(\lfloor mx\rfloor,m-1),\qquad
 q(y)=\min(\lfloor my\rfloor,m-1)
 \]
 
-로 정의한다. 합의 짝홀에 따라
+The parity of the sum selects the tensor:
 
 \[
 K(x,y)=\begin{cases}
-cD_{\epsilon,\theta},&p(x)+q(y)\text{가 짝수},\\
-I,&p(x)+q(y)\text{가 홀수}
+cD_{\epsilon,\theta},&p(x)+q(y)\text{ is even},\\
+I,&p(x)+q(y)\text{ is odd}.
 \end{cases}
 \]
 
-이다. Q1 요소의 네 Gauss점에서 위 조건을 각각 평가한다.
-블록 경계가 mesh 선에 정렬되면 각 요소의 텐서가 일정하여 정확 적분이고,
-정렬되지 않으면 잘린 요소에서 4점 근사 적분을 사용한다.
+The assembler evaluates the parity at all four Gauss points in each Q1 element. If the block boundaries follow mesh lines, the tensor is constant on each element and quadrature is exact. Otherwise, cut elements use a four-point approximation.
 
-따라서 `checker_cells=4`이고 셀 수 \(n+1\)가 4의 배수이면 정렬되지만,
-`checker_cells=3` 또는 5인 경우에는 일반적으로 그렇지 않다.
+With `checker_cells=4`, the blocks line up with the mesh when the cell count \(n+1\) is a multiple of four. For `checker_cells=3` or `5`, the mesh sizes used in the study generally do not align with the blocks.
 
-### 8.6 `channel`: 대각선 띠 영역
+### 8.6 `channel` — a diagonal band
 
 \[
 \mathcal C=\{(x,y):|y-x|\le w\},\qquad
@@ -442,19 +385,15 @@ w=\texttt{channel_width},
 \[
 K(x,y)=\begin{cases}
 cD_{\epsilon,\theta},&(x,y)\in\mathcal C,\\
-I,&\text{그 외}.
+I,&\text{otherwise}.
 \end{cases}
 \]
 
-여기서 \(w\)는 코드가 사용하는 \(|y-x|\)의 threshold이다.
-대각선 \(y=x\)에 수직인 물리적 반폭은 \(w/\sqrt2\)다.
-띠의 방향은 대각선으로 고정되어 있고, 확산 텐서의 각도 \(\theta\)는
-별도로 선택된다. 두 방향이 항상 일치하는 것은 아니다.
+The code uses \(w\) as a threshold on \(|y-x|\). The physical half-width measured perpendicular to \(y=x\) is \(w/\sqrt2\). The band follows the diagonal, while the diffusion tensor angle \(\theta\) is selected independently. The two directions can differ.
 
-각 Gauss점에서 \(|y_q-x_q|\le w\)를 평가하고 8.4절과 같은 합을 만든다.
-경계 \(y-x=\pm w\)가 셀 내부를 지나는 곳에는 적분 오차가 남을 수 있다.
+At each Gauss point, the implementation tests \(|y_q-x_q|\le w\) and forms the sum from Section 8.4 using the band indicator. Quadrature error can remain in cells cut by \(y-x=\pm w\).
 
-### 8.7 `variable_coefficient`: 매끄러운 양의 가변계수
+### 8.7 `variable_coefficient` — a smooth positive coefficient
 
 \[
 \begin{aligned}
@@ -466,18 +405,16 @@ a(x,y)&=\exp\!\left[
 \end{aligned}
 \]
 
-\(\nu\)는 `frequency`, \(\phi\)는 `phase`다.
-지수함수를 사용하므로 \(a(x,y)>0\)이고,
+Here \(\nu\) is `frequency` and \(\phi\) is `phase`. The exponential guarantees \(a(x,y)>0\), with
 
 \[
 c^{-1/2}\le a(x,y)\le c^{1/2},\qquad
 \frac{\max a}{\min a}\le c
 \]
 
-이다. 유한한 영역과 선택한 \(\nu,\phi\) 때문에 양 끝값이 반드시 실제로
-달성되는 것은 아니다. 따라서 \(c\)는 여기서 가능한 계수 대비의 상한이다.
+The finite domain and the chosen \(\nu,\phi\) may prevent the coefficient from attaining the endpoints. Thus \(c\) is an upper bound on the actual coefficient contrast.
 
-요소행렬은
+The quadrature approximation to the element matrix is
 
 \[
 \widetilde A^E_{ab}=
@@ -485,67 +422,54 @@ c^{-1/2}\le a(x,y)\le c^{1/2},\qquad
 \widehat\nabla N_a(q)^TD_{\epsilon,\theta}\widehat\nabla N_b(q).
 \]
 
-네 점에 서로 다른 가중치가 붙는다. 평균 계수 \(\bar a\)를 먼저 구해서
-\(\bar a A^E(D)\)로 만드는 것과 일반적으로 같지 않다.
-형상함수의 기울기 곱도 Gauss점마다 달라지기 때문이다.
+Each Gauss point carries its own coefficient value. The products of shape-function gradients also vary between points, so taking the average coefficient \(\bar a\) first and using \(\bar a A^E(D)\) would generally give a different matrix.
 
-또한 가변계수의 강형식을 전개하면
+Expanding the strong form gives
 
 \[
 -a\,\nabla\cdot(D\nabla u)-(\nabla a)^TD\nabla u=f
 \]
 
-지만, 약형 조립에서는 \(\nabla a\)를 직접 계산할 필요가 없다.
-네 Gauss점의 \(aD\)를 사용하면 된다.
+The weak-form assembly only needs \(aD\) at the four Gauss points and avoids explicitly differentiating \(a\).
 
-### 연구 생성기의 기본 parameter 범위
+### Default parameter ranges in the research generator
 
-아래는 `research_data._specification`의 범위이며, 구형 `v67.data.dataset`
-함수의 별도 난수 범위나 개별 수동 case와 혼동하면 안 된다.
+The table gives the ranges in `research_data._specification`. The older `v67.data.dataset` function uses its own sampling ranges, and manually specified cases can use other values.
 
-| 항목 | 기본 train/validation/final |
+| Parameter | Default training, validation and final splits |
 |---|---|
-| 일반 비등방성 | \(\log_{10}\epsilon\sim U(-3,-1)\) |
+| Anisotropy, except near-isotropic cases | \(\log_{10}\epsilon\sim U(-3,-1)\) |
 | near-isotropic | \(\epsilon\sim U(0.8,1)\) |
-| 일반 회전각 | \(15,30,45,60,75^\circ\) 중 하나 |
-| aligned 회전각 | \(0,90^\circ\) 중 하나 |
+| Rotation angle | One of \(15,30,45,60,75^\circ\) |
+| Grid-aligned rotation angle | One of \(0,90^\circ\) |
 | heterogeneous contrast | \(\log_{10}c\sim U(1,3)\) |
-| patch 중심 | 두 좌표 각각 \(U(0.35,0.65)\) |
-| patch의 x/y 반폭 | 각각 \(U(0.13,0.24)\) |
-| checker block 수 | 3, 4, 5 중 하나 |
+| Patch center | \(U(0.35,0.65)\) in each coordinate |
+| Patch half-width in x and y | \(U(0.13,0.24)\) in each direction |
+| Number of checkerboard blocks per direction | One of 3, 4, 5 |
 | channel threshold \(w\) | \(U(0.06,0.13)\) |
 | variable frequency \(\nu\) | \(U(0.7,2.5)\) |
-| phase \(\phi\), geometry phase \(\psi\) | 각각 \(U(0,2\pi)\) |
-| 전체 행렬 scale | \(\log_{10}s\sim U(-0.5,0.5)\) |
+| Phase \(\phi\), geometry phase \(\psi\) | \(U(0,2\pi)\) for each |
+| Global matrix scale | \(\log_{10}s\sim U(-0.5,0.5)\) |
 
-세 uniform family는 \(c=1\)로 덮어쓴다. 모든 case에 생성되는 geometry
-parameter 중 일부는 해당 family에서 실제로 사용되지 않는다.
-훈련 격자 수와 family당 표본 수는 study 설정이 결정하며 Q1의 수학적
-정의와는 별개다.
+The three spatially uniform families set \(c=1\). The generator samples geometry parameters for every case, and each family uses the parameters that enter its coefficient field. Study settings determine the grid sizes and the number of samples per family independently of the Q1 discretization.
 
-## 9. OOD에서도 Q1을 유지한다
+## 9. Q1 in out-of-distribution tests
 
-기존 OOD protocol은 보존된다. Grid OOD는 더 큰 격자,
-rotation OOD는 \(7.5,22.5,37.5,52.5,67.5,82.5^\circ\),
-anisotropy OOD는 \(\log_{10}\epsilon\sim U(-5,-3.1)\),
-contrast OOD는 \(\log_{10}c\sim U(3.2,5)\)를 사용한다.
-Aligned family의 각도는 해당 family 정의에 따라 계속 0/90도다.
+The original OOD protocol in `research_data` applies to Q1. Grid OOD uses a larger grid. Rotation OOD uses angles of \(7.5,22.5,37.5,52.5,67.5,82.5^\circ\). Anisotropy OOD uses \(\log_{10}\epsilon\sim U(-5,-3.1)\), and contrast OOD uses \(\log_{10}c\sim U(3.2,5)\). The aligned family keeps the angles that define it, 0 and 90 degrees.
 
-Topology OOD는 heterogeneous 4개 family에서 계수장의 기하만 바꾼다.
-선택한 Q1 형상함수, 4점 적분, 경계 제거 규칙은 그대로다.
-\(\psi=\texttt{geometry_phase}\), \(d=0.04\sin\psi\)라 하자.
+In this protocol, topology OOD changes the geometry of the coefficient field in the four heterogeneous families. All use the same Q1 shape functions, four-point quadrature and boundary elimination. Let \(\psi=\texttt{geometry_phase}\) and \(d=0.04\sin\psi\).
 
-**Local patch:** 두 타원의 합집합을 hard 영역으로 사용한다.
+**Local patch.** The high-contrast region is the union of two ellipses:
 
 \[
 \left(\frac{x-0.30-d}{0.20}\right)^2+
 \left(\frac{y-0.36}{0.13}\right)^2<1
-\quad\text{또는}\quad
+\quad\text{or}\quad
 \left(\frac{x-0.72}{0.12}\right)^2+
 \left(\frac{y-0.65-d}{0.23}\right)^2<1.
 \]
 
-**Checkerboard:** 행마다 어긋나는 블록을 사용한다.
+**Checkerboard.** The blocks are staggered from one row to the next:
 
 \[
 r=\lfloor(m+1)y\rfloor,\qquad
@@ -553,17 +477,17 @@ t=\left\lfloor mx+\tfrac12(r\bmod2)+\frac\psi{2\pi}\right\rfloor,
 \qquad\text{hard}\iff(r+t)\bmod2=0.
 \]
 
-**Channel:** \(g(x)=0.20\sin(2\pi x+\psi)\)에 대해 두 곡선 띠의 합집합이다.
+**Channel.** With \(g(x)=0.20\sin(2\pi x+\psi)\), the region is the union of two curved bands:
 
 \[
 |y-0.32-g(x)|<w
-\quad\text{또는}\quad
+\quad\text{or}\quad
 |y-0.74+0.5g(x)|<0.65w.
 \]
 
-이 세 경우는 hard 영역 안의 \(cD\), 밖의 \(I\)를 사용한다.
+All three cases use \(cD\) inside the high-contrast region and \(I\) outside. The label “hard” in the checkerboard formula denotes this high-contrast region.
 
-**Variable coefficient:** 서로 다른 공간 주파수를 섞는다.
+**Variable coefficient.** The coefficient combines different spatial frequencies:
 
 \[
 a_{\rm OOD}(x,y)=\exp\!\left[\alpha\left\{
@@ -573,24 +497,19 @@ a_{\rm OOD}(x,y)=\exp\!\left[\alpha\left\{
 \qquad K=a_{\rm OOD}D.
 \]
 
-Q1은 위 조건/식을 각 물리 Gauss점에서 평가하므로,
-OOD topology 경로가 P1으로 되돌아가지 않는다.
+The Q1 topology OOD path evaluates these conditions and formulas at the physical Gauss points of each quadrilateral.
 
-## 10. 전체 조립, Dirichlet 경계, SPD
+## 10. Global assembly, Dirichlet boundaries and positive definiteness
 
-요소의 내부 자유도를 전역 벡터에서 읽어 오는 행렬을 \(S_E\)라 하자.
-경계 자유도는 값이 0이므로 해당 행이 0인 형태로 생각할 수 있다.
-전역 행렬은
+Let \(S_E\) extract the nodal values for element \(E\) from the global interior vector. A row corresponding to a boundary node is zero because its prescribed value is zero. The global matrix is
 
 \[
 \boxed{A_h=\sum_E S_E^T\widetilde A^ES_E\in\mathbb R^{n^2\times n^2}}.
 \]
 
-코드는 요소 기여를 COO 형식으로 모으고, 같은 전역 위치의 중복을 합산한
-후 CSR로 변환한다. 대칭화 \((A+A^T)/2\)는 부동소수점 누적의 작은
-비대칭을 제거하는 용도이며, SPD를 임의로 강제하는 shift가 아니다.
+The implementation collects element contributions in COO format and converts them to CSR, summing duplicates at each global position. Symmetrizing with \((A+A^T)/2\) removes small asymmetries from floating-point accumulation. No diagonal shift is used to impose positive definiteness.
 
-경계를 포함한 시스템을 블록으로 쓰면
+Partitioning the full system into interior and boundary nodes gives
 
 \[
 \begin{bmatrix}A_{II}&A_{IB}\\A_{BI}&A_{BB}\end{bmatrix}
@@ -598,36 +517,24 @@ OOD topology 경로가 P1으로 되돌아가지 않는다.
 =\begin{bmatrix}b_I\\b_B\end{bmatrix},\qquad U_B=0
 \]
 
-이므로 내부 방정식은 \(A_{II}U_I=b_I\)다.
-구현은 처음부터 내부 행/열만 모으며, 비영 Dirichlet 경계조건에 필요한
-\(-A_{IB}U_B\) 우변 보정은 현재 문제 범위에 없다.
+The interior equation therefore reduces to \(A_{II}U_I=b_I\). The implementation assembles only interior rows and columns. Nonzero Dirichlet values would require the right-hand-side correction \(-A_{IB}U_B\), outside the scope of this problem.
 
-SPD의 이유도 Gauss 적분식에서 직접 확인된다. 임의의 내부 벡터 \(V\)와
-그 Q1 함수 \(v_h\)에 대해
+The quadrature formula also shows why the interior matrix is SPD. For any interior nodal vector \(V\) and its Q1 function \(v_h\),
 
 \[
 V^TA_hV=\sum_E\sum_{q=1}^4\frac{h^2}{4}
 \nabla v_h(x_q)^TK(x_q)\nabla v_h(x_q)\ge0.
 \]
 
-모든 \(K(x_q)\)는 SPD이고 가중치는 양수다.
-에너지가 0이면 네 점에서 기울기가 모두 0이다.
-Q1 함수의 기울기는 \(\beta+\delta\eta,\gamma+\delta\xi\) 꼴이므로
-서로 다른 두 \(\xi\), 두 \(\eta\)에서 모두 0이면
-\(\beta=\gamma=\delta=0\)이다. 각 요소에서 상수이고, 연속성으로
-연결된 전체 mesh에서 같은 상수이며, 0 경계조건 때문에 그 상수는 0이다.
-따라서 \(V\ne0\)이면 \(V^TA_hV>0\)이다.
+Each \(K(x_q)\) is SPD and every quadrature weight is positive. Zero energy requires the gradient to vanish at all four points of every element. Its reference components have the form \(\beta+\delta\eta,\gamma+\delta\xi\). Vanishing at two distinct \(\xi\) and two distinct \(\eta\) forces \(\beta=\gamma=\delta=0\). The function is then constant on each element. Continuity makes the constant the same across the connected mesh, and the homogeneous boundary condition forces it to zero. Hence \(V\ne0\) implies \(V^TA_hV>0\).
 
-이 성질은 계수 불연속을 네 점으로 완벽히 적분했다는 주장과 다르다.
-**근사 적분으로 만든 행렬의 SPD**와 **연속 PDE에 대한 정확성**은 별도다.
+This argument establishes **positive definiteness of the matrix assembled by quadrature**. Four points can still integrate a discontinuity inaccurately. **Accuracy relative to the continuous PDE** requires a separate check.
 
-## 11. 왜 9-point stencil인가
+## 11. Origin of the nine-point stencil
 
-Q1 절점 하나는 자기 주변 네 사각 요소에 들어간다. 그 요소에서 공유하는
-절점의 합집합이 자신과 상하좌우·네 대각선이므로 최대 9개 연결이 생긴다.
-계수에 따라 일부 항은 0일 수 있다.
+An interior Q1 node belongs to the four surrounding squares. Across these elements it can couple to itself, its four axial neighbors and its four diagonal neighbors, giving at most nine entries. Some entries may vanish for particular coefficients.
 
-일정 \(K=I\)의 내부 stencil은 FEM stiffness 기준으로
+For constant \(K=I\), the interior FEM stiffness stencil is
 
 \[
 \boxed{\frac13\begin{bmatrix}
@@ -635,8 +542,7 @@ Q1 절점 하나는 자기 주변 네 사각 요소에 들어간다. 그 요소�
 \end{bmatrix}}.
 \]
 
-일정 텐서를 \(K=\bigl[\begin{smallmatrix}a&b\\b&c\end{smallmatrix}\bigr]\)라 쓰고,
-그림의 가로축을 \(x\), 세로축을 \(y\)로 잡으면 일반식은
+For a constant tensor \(K=\bigl[\begin{smallmatrix}a&b\\b&c\end{smallmatrix}\bigr]\), the general stencil, with \(x\) horizontal and \(y\) vertical, is
 
 \[
 \begin{bmatrix}
@@ -646,31 +552,25 @@ Q1 절점 하나는 자기 주변 네 사각 요소에 들어간다. 그 요소�
 \end{bmatrix}.
 \]
 
-강한 비등방성에서는 일부 비대각 원소가 양수가 될 수 있다.
-예를 들어 \(a=1,c=10^{-3},b=0\)이면 수직 이웃 계수
-\((a-2c)/3\)는 양수다. SPD라고 해서 M-matrix 조건이나 discrete
-maximum principle, 빠른 point smoother 수렴까지 자동으로 얻는 것은 아니다.
+Some off-diagonal entries can be positive under strong anisotropy. For example, \(a=1,c=10^{-3},b=0\) gives a positive coefficient \((a-2c)/3\) for each vertical neighbor. Positive definiteness alone guarantees neither the M-matrix property, the discrete maximum principle, nor rapid convergence of a point smoother.
 
-기존 CNN의 가장 미세한 행렬 입력은 대각 성분 관련 1채널과 국소 3×3
-stencil 9채널이므로 Q1 연결을 담을 수 있다. Galerkin으로 만들어진 더
-거친 행렬의 support와 feature 추출 규칙은 기존 solver 설계를 따른다.
+On the finest grid the original CNN receives one diagonal-related channel and nine channels for the local 3×3 matrix stencil. These can encode the Q1 connections. On coarser grids, the Galerkin operators and feature extraction follow the existing solver design.
 
-## 12. 우변은 현재도 이산 제조해 방식이다
+## 12. The discrete manufactured right-hand side
 
-연속 FEM의 정석적인 load vector는
+The standard finite-element load vector for a prescribed continuous source is
 
 \[
 b_I^{\rm load}=\int_\Omega N_If\,d\Omega
 \]
 
-이며, Q1의 4점 적분으로 근사한다면
+Four-point Q1 quadrature approximates an element contribution by
 
 \[
 \widetilde b_a^E=\frac{h^2}{4}\sum_{q=1}^4N_a(q)f(x_q,y_q)
 \]
 
-이다. 그러나 **기존 연구 데이터 생성기는 이 연속 부하 적분을 사용하지
-않는다.** Q1 추가 후에도 solver 비교 조건을 유지하기 위해
+The **original research data generator uses a discrete manufactured right-hand side**. It keeps the same solver comparison protocol with Q1 and defines
 
 \[
 \begin{aligned}
@@ -684,93 +584,56 @@ A&=sA_h,\qquad \boxed{b=AU_*}
 \end{aligned}
 \]
 
-를 사용한다. `assemble_problem`의 단순 예제는 합성 모드 4개 없이
-첫 사인 함수만 사용한다.
+The simpler `assemble_problem` example uses just the first sine mode and omits the four additional modes.
 
-따라서 \(U_*\)는 생성된 **이산 선형계**의 정확해다.
-원래 연속 PDE의 특정 \(f\)에 대한 해석적 정확해라는 뜻은 아니다.
-특히 불연속 \(K\)에서 임의의 매끄러운 사인 함수를 넣으면 계면 flux
-연속성을 자동으로 만족하지 않는다. 이를 보통의 매끄러운 연속 source를
-가진 interface 문제의 정확해로 해석하면 안 된다.
+By construction, \(U_*\) is the exact solution of the generated **discrete linear system**. Interpreting it as an analytical solution of the continuous PDE requires specifying a compatible \(f\). In particular, an arbitrary smooth sine field need not have continuous normal flux across a jump in \(K\). Such a field cannot in general serve as an exact solution of an interface problem with an ordinary smooth source.
 
-같은 계수 parameter·격자·seed를 P1과 Q1에 사용하면 같은 절점 벡터
-\(U_*\)를 유지하면서 \(A\)가 달라져 각각의 \(b\)도 달라진다.
-이는 각각의 이산계를 같은 목표 오차까지 푸는 solver 실험이다.
-P1/Q1의 연속 PDE 이산화 오차를 비교하려면 **같은 연속 \(f\)**를 정하고
-각 요소의 load를 조립해 해석해 또는 충분히 정밀한 기준해와 비교해야 한다.
+Using the same coefficient parameters, grid and seed for P1 and Q1 gives the same nodal vector \(U_*\). The matrices \(A\) differ, so each discretization has its own \(b\). The experiment compares solvers on their respective discrete systems at the same target tolerance. To compare continuum discretization errors, prescribe **the same continuous source \(f\)**, assemble the corresponding loads for both element types and compare each solution with an analytical or sufficiently resolved reference solution.
 
-전체 scale \(s\in[10^{-0.5},10^{0.5}]\)는 실제 \(A,b\)에 모두 곱해진다.
-Solver 입력을 자동으로 최대 원소 1로 정규화하는 것은 아니다.
-다만 duplicate/leakage 검사에서는
+The global scale \(s\in[10^{-0.5},10^{0.5}]\) multiplies both \(A\) and \(b\). The solver receives these scaled values. Only the duplicate and leakage checks use the normalized entries
 
 \[
 \operatorname{round}\left(A_{ij}/\max_{kl}|A_{kl}|,11\right)
 \]
 
-의 희소 구조·값으로 scale-invariant hash를 만든다.
-따라서 동일 행렬을 상수 배율만 달리해 별개의 학습/평가 operator라고
-세는 일을 방지한다. 이 hash 정규화와 CNN feature 정규화는 다른 목적이다.
+together with the sparsity pattern to compute a scale-invariant hash. This prevents constant multiples of one matrix from counting as distinct training and evaluation operators. CNN feature normalization serves a different purpose.
 
-## 13. Bilinear prolongation과의 정확한 관계
+## 13. Relation to bilinear prolongation
 
-균일하게 세분화한 Q1 공간에서는 \(V_H^{Q1}\subset V_h^{Q1}\)이다.
-Coarse Q1 함수는 fine 사각형에 제한해도 각 좌표별 1차 다항식이기 때문이다.
-Coarse 형상함수를 \(\Phi_J^H\), fine 절점을 \(x_i^h\)라 하면
+Uniform refinement gives nested Q1 spaces, \(V_H^{Q1}\subset V_h^{Q1}\). A coarse Q1 function restricted to a fine quadrilateral still has degree at most one in each coordinate. Let \(\Phi_J^H\) be a coarse shape function and \(x_i^h\) a fine node. Then
 
 \[
 \boxed{P_{iJ}=\Phi_J^H(x_i^h)}
 \]
 
-로 설정하면 coarse 함수를 fine Q1 함수로 정확히 표현할 수 있다.
-그 값은 바로 bilinear 가중치다.
+represents the coarse function exactly in the fine Q1 space. The resulting entries are the bilinear interpolation weights.
 
-- 기존 coarse 절점: injection, 가중치 1.
-- coarse 변의 중점: 양 끝 가중치 각각 1/2.
-- coarse 셀 중심: 네 꼭짓점 가중치 각각 1/4.
+- At a coincident coarse node, injection gives weight 1.
+- At the midpoint of a coarse edge, each endpoint has weight 1/2.
+- At the center of a coarse cell, each of its four vertices has weight 1/4.
 
-전체 내부 자유도 행렬에서는 경계 열을 제거하므로 경계에 인접한 행의
-가중치 합이 1보다 작을 수 있다. 0 경계값을 곱할 항을 생략한 것이므로
-이를 무조건 재정규화해 1로 만들면 다른 연산이 된다.
+Eliminating boundary columns leaves some boundary-adjacent rows with a weight sum below one. The omitted terms would multiply prescribed zero values. Renormalizing those rows to one would change the interpolation operator.
 
-Galerkin 계층은 기존과 같이
+The multigrid hierarchy uses the Galerkin construction
 
 \[
 R_\ell=P_\ell^T,\qquad A_{\ell+1}=P_\ell^TA_\ell P_\ell
 \]
 
-를 사용한다. 바뀌는 것은 최초 \(A_0\)의 조립이고, coarse level마다
-다시 Q1 PDE를 조립하는 구조가 아니다.
-설정에 따라 bilinear, EM, learned \(P_\ell\)를 사용하는 기존 로직은
-이 행렬 위에서 작동한다.
+Q1 changes the assembly of the finest matrix \(A_0\). All coarse operators are formed algebraically from the preceding level. The existing bilinear, energy-minimizing (EM) and learned choices of \(P_\ell\) operate on this matrix as selected by the configuration.
 
-정확히 같은 bilinear form을 적분한 중첩 FEM이라면 자연 보간의 Galerkin
-행렬과 coarse FEM 행렬은 일치한다. 그러나 variable/discontinuous \(K\)에
-대해 fine 셀들의 2×2 quadrature와 coarse 셀의 2×2 quadrature를 각각 쓰면
-샘플링 점이 다르므로 **재이산화한 coarse Q1 행렬과의 일치가 일반적으로
-보장되지 않는다.** 현재 구현은 Galerkin 정의를 사용한다.
+For nested finite-element spaces with exactly integrated identical bilinear forms, the Galerkin matrix built by natural interpolation equals the directly assembled coarse FEM matrix. For variable or discontinuous \(K\), applying 2×2 quadrature on each fine cell and applying it independently on the coarse cell samples different points. **A directly reassembled coarse Q1 matrix can therefore differ from the Galerkin matrix.** This implementation uses the Galerkin matrix.
 
-EM/NN이 \(P\)의 가중치를 조정하면 coarse 보정 공간도 바뀐다.
-그 결과를 자연스러운 coarse Q1 공간과 무조건 동일시해서는 안 된다.
-다만 \(A\)가 SPD이고 \(P\)가 full column rank이면
-\(z^TP^TAPz=(Pz)^TA(Pz)>0\)이므로 Galerkin coarse 행렬도 SPD다.
+When EM or the network adjusts the weights of \(P\), the coarse correction space can differ from the natural coarse Q1 space. If \(A\) is SPD and \(P\) has full column rank, then for every nonzero \(z\), \(z^TP^TAPz=(Pz)^TA(Pz)>0\). The Galerkin coarse matrix is therefore SPD.
 
-## 14. 정확성과 해석에서 남는 제한
+## 14. Accuracy and limitations
 
-Q1 구현은 네 Gauss점으로 tensor field를 평가하며, 계수 불연속선을 추적해
-요소를 나누는 interface integration이나 cut-cell 적분을 하지 않는다.
-따라서 다음을 구별해야 한다.
+Q1 samples the tensor field at four Gauss points. It does not subdivide elements along coefficient jumps for interface or cut-cell integration. Three errors matter when interpreting a result.
 
-1. **표현 오차:** Q1 공간이 정확한 연속 해를 얼마나 잘 표현하는가.
-2. **적분 오차:** 네 Gauss점 합이 정확한 weak-form 적분과 얼마나 다른가.
-3. **대수적 오차:** MG가 만들어진 \(AU=b\)를 얼마나 정확히 풀었는가.
+1. **Approximation error** measures how closely the Q1 space can represent the continuous solution.
+2. **Quadrature error** measures how closely the four-point sum approximates the exact weak-form integral.
+3. **Algebraic error** measures how closely the MG iterate solves the assembled system \(AU=b\).
 
-현재 \(b=AU_*\)와 residual tolerance는 세 번째를 직접 측정한다.
-잔차가 작고 \(U\approx U_*\)라는 사실만으로 첫째·둘째 오차가 작다고
-검증되는 것은 아니다. 불연속 계면에서의 기울기 변화는 적분점 증가만으로
-Q1 기저에 새로 생기지 않는다.
+With \(b=AU_*\), comparison with \(U_*\) measures the third error directly, and the residual tolerance controls the algebraic stopping criterion. A small residual and \(U\approx U_*\) alone do not establish small approximation or quadrature errors. Increasing the number of quadrature points does not enrich the Q1 basis to represent a gradient jump inside a cut element.
 
-Q1의 직접적인 연구상 이점은 기존 bilinear 보간과의 함수 공간 일관성,
-삼각분할 대각선 선택의 제거, 그리고 같은 structured-grid CNN 입력 구조에서
-이산화 방식에 따른 일반화를 비교할 수 있다는 점이다. 실제 총시간의 변화는
-행렬 비영 원소 수, smoother 비용, 계층 생성 비용, 필요한 cycle 수를 모두
-측정해야 판단할 수 있다.
+For this study Q1 provides a finite-element space consistent with bilinear interpolation and removes the choice of a triangulation diagonal. It also makes it possible to compare generalization across discretizations with the same structured-grid CNN inputs. Assessing the effect on elapsed time requires measuring matrix nonzeros, smoother cost, hierarchy setup cost and cycles to convergence.

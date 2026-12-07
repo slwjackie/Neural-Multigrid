@@ -1,6 +1,6 @@
 # Hybrid-teacher CNN multigrid
 
-Branch: **`cnn-prolongation-bamg-energy-teacher`** · [한국어 안내](README_KR.md) · [Documentation index](docs/README.md)
+Branch: **`cnn-prolongation-bamg-energy-teacher`** · [Documentation index](docs/README.md)
 
 This branch studies learned prolongation for synthetic **2D SPD diffusion systems on structured Q1 FEM grids**. The current workflow trains Weight CNNs from BAMG + energy teacher labels at **λ = 10, 30, 50**, compares scratch and warm initialization, and selects one CNN family from the finest input grid size using development validation. The newest opt-in experiment compares **`row9` and `symmetric9` matrix features** with the original ten-channel representation.
 
@@ -41,7 +41,7 @@ The verified numerical comparison supplies the teacher optimizer and MG settings
 | `row9` | Log diagonal + eight signed neighbors `A_ij / d_i` | 28 |
 | `symmetric9` | Log diagonal + eight signed neighbors `A_ij / sqrt(d_i d_j)` | 28 |
 
-Here `d_i = max(A_ii, 1e-14)` and the log channel is `log(d_i / median(d) + 1e-12)`; feature9 rejects nonpositive diagonals. Feature normalization does not modify the linear system. Geometry and the 16-slot mask are retained; nine matrix channels do not mean nine total CNN inputs. Coarse fill-in beyond the eight neighbor offsets is not fully represented.
+Here `d_i = max(A_ii, 1e-14)` and the log channel is `log(d_i / median(d) + 1e-12)`; feature9 rejects nonpositive diagonals. Feature normalization does not modify the linear system. All 16 support-mask channels enter the first convolution, even though each row of the resulting prolongation matrix uses at most four coarse connections. Coarse fill-in beyond the eight neighbor offsets is not fully represented.
 
 Scratch starts with random weights. Warm starts from the verified source CNN, resets the optimizer and trains every layer. Feature9 transfers a legacy checkpoint by dropping the first convolution's center-input column; this is **not a function-preserving conversion or an exact resume**. The `old_cnn` control continues to use its original ten-channel features.
 
@@ -97,11 +97,17 @@ test -f "$BAMG_SOURCE_STUDY/data/research_freeze.json" && \
 test -f "$BAMG_TEACHER_COMPARISON/teacher_comparison.json"
 ```
 
-Stop and correct these paths if the check fails. If these inputs do not exist, follow the [BAMG source-study guide](docs/bamg_compact_weight_study.md) and [numerical comparison guide](docs/bamg_energy_teacher_comparison.md) first. A clone alone does not supply trained checkpoints or completed experiments.
+If either check fails, verify the paths. To generate missing inputs, follow the [BAMG source-study guide](docs/bamg_compact_weight_study.md) and the [numerical teacher comparison guide](docs/bamg_energy_teacher_comparison.md). These studies produce the checkpoints and comparison results required by the CNN launchers.
+
+If you trained the source model and validation selected an eligible checkpoint, set `BAMG_SOURCE_STUDY` to that run’s output directory. If its `data/research_freeze.json` is missing, run the following command from the source checkout to create it.
+
+```bash
+python scripts/run_v6_7_bamg_study.py freeze --output "$BAMG_SOURCE_STUDY"
+```
 
 ### Smoke, then a fresh 560-case symmetric9 study
 
-Smoke uses two n=7 TRAIN/validation cases, three λ values, two arms and one seed (six tiny training runs). It checks execution, not research performance. Use separate, previously unused output paths:
+The smoke preset uses two n=7 training operators and two n=7 validation operators. Three λ values, two initialization methods, and one seed give six short training runs. It checks execution, not research performance. Use separate, previously unused output paths:
 
 ```bash
 python -u scripts/run_v6_7_bamg_energy_cnn_feature9.py run \
@@ -142,7 +148,7 @@ python scripts/run_v6_7_bamg_energy_cnn_feature9.py report \
   --output artifacts/feature9_symmetric9_560_q1
 ```
 
-The report is available after development benchmarking finishes. For 1,120 cases, use `configs/v6_7_bamg_energy_cnn_feature9_symmetric9_1120_q1.json`, a new output, and `--development-study artifacts/feature9_symmetric9_560_q1`. Complete the smaller development comparison first and keep final/OOD unopened. Choose dataset size, feature mode and budgets from development evidence before freezing.
+The report is available after development benchmarking finishes. For 1,120 cases, use `configs/v6_7_bamg_energy_cnn_feature9_symmetric9_1120_q1.json`, a new output, and `--development-study artifacts/feature9_symmetric9_560_q1`. The 1,120-case scratch arm initializes a new CNN. `--development-study` shares the operator cohort and validation cases across the two studies. Complete the smaller development comparison first and keep final/OOD unopened. Choose dataset size, feature mode and budgets from development evidence before freezing.
 
 ## Freeze and final/OOD are separate commands
 
@@ -172,6 +178,8 @@ python scripts/run_v6_7_bamg_energy_cnn_feature9.py report-final \
 python scripts/run_v6_7_bamg_energy_cnn_feature9.py report-final \
   --output artifacts/feature9_symmetric9_560_q1 --group ood_grid
 ```
+
+The [expanded final/OOD protocol](docs/bamg_energy_cnn_initialization_comparison.md#expanded-finalood-protocol) describes how the problems and right-hand sides are generated.
 
 | Research holdout split | Independent operators |
 | --- | ---: |

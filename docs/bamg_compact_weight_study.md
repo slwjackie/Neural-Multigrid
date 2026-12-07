@@ -1,45 +1,26 @@
-# 고정 bilinear support의 BAMG teacher와 Weight CNN
+# BAMG teacher and Weight CNN with fixed bilinear support
 
-`support_mode: "fixed_bilinear"`은 **teacher 라벨 생성, 지도학습, 잔차 미세조정,
-배포의 모든 단계**에서 같은 기하학적 연결을 사용한다. 각 행의 연결 수는
-위치에 따라 1/2/4개다. `k=4` top-k와는 다르며, 이 모드에서는 k가 연결을
-선택하지 않는다. 경계 행합, identity injection, signed L1 cap은 유지된다.
+With `support_mode: "fixed_bilinear"`, **teacher label generation, supervised training, residual fine-tuning, and deployment** all use the same geometric connections. Each row has one, two, or four connections, depending on its position. A top-k mask with `k=4` selects connections by rank. In fixed-support mode, geometry determines the connections independently of k. Both modes preserve the boundary row sums, identity injection, and signed-row L1 cap.
 
-Teacher는 기존 BAMG의 relaxed-vector LS와 bootstrap enrichment를 사용하되,
-연결 선택 없이 가까운 연결의 값만 최적화한다. Weight CNN도 해당 mask 안에서
-값을 직접 생성한다. Bilinear 값에 보정을 더하는 decoder로 바꾸지 않는다.
-Classical line_alt, pre/post sweeps, full coarsening, 실제 Galerkin, coarse LU는 같다.
+The teacher uses the existing BAMG least-squares fit to relaxed test vectors and bootstrap enrichment. It optimizes only the weights on the prescribed neighboring connections. The Weight CNN predicts the weights directly on the same mask, without adding a learned correction to bilinear weights. The comparison uses the same classical `line_alt` smoother, pre- and post-smoothing sweeps, full coarsening, Galerkin operators built from each level's prolongation, and coarse-grid LU solve.
 
-초기 Q1 A가 9-point이고 모든 level이 이 support를 사용하면 coarse A도 9-point
-범위에 남는다. 이로써 먼 coarse 연결 때문에 batched line solve가 꺼지는
-경로를 피한다. 수렴 실패 제거 또는 EM5보다 빠른 warm solve를 보장하는 것은 아니다.
+If the initial Q1 matrix A has a nine-point stencil and every level uses this support, each coarse matrix also fits within a nine-point stencil. This avoids distant coarse connections that would disable the batched line solve. Convergence failures and warm solve times relative to EM5 still need to be measured.
 
-## CNN 재학습과 기존 체크포인트
+## Retraining the CNN and using existing checkpoints
 
-- Teacher 자체(`teacher` 명령, `bootstrap_C` 비교군)를 시험하는 데 CNN 학습은 필요 없다.
-- 기존 자유-mask CNN은 새 mask에서 학습된 모델이 아니다. 이전 성능을 그대로
-  인정하거나 이전 `benchmark.json`에 새 결과를 섞지 않는다.
-- 새 모드에는 Mask CNN이 없다. Weight CNN 하나만 지도학습하고 미세조정한다.
-- 호환되는 기존 BAMG Weight CNN은 `--init-weight`로 초기값을 재사용할 수 있다.
-  이는 추가 학습의 시작점이며, 추가 학습이 필요 없다는 뜻은 아니다.
-- `supervised_models.pt`, `deployment_uniform.pt`, `deployment_terminal.pt`,
-  `pretrain.pt`, `finetune_*.pt`의 weight tensors를 지원한다. 모델 spec이 정확히
-  일치해야 한다. 다른 구조의 과거 residual CNN은 자동 변환하지 않는다.
-- optimizer, 이전 update 수, Mask CNN, 이전 mask는 가져오지 않는다.
-  `weight_initialization.json`에 원본 SHA-256을 기록하고 원본은 수정하지 않는다.
-- `--resume`은 **새 모드로 이미 시작한 동일 실험**의 중단 후 재개다.
-  `--init-weight`와 동시에 사용할 수 없다.
+- The `teacher` command and the `bootstrap_C` comparison evaluate the numerical teacher without training a CNN.
+- A CNN trained with a freely selected mask needs a new evaluation on the fixed mask. Keep the new results separate from the earlier `benchmark.json`.
+- This mode uses a single Weight CNN for supervised training and fine-tuning. It does not use a Mask CNN.
+- Supply `--init-weight` to start a new training run from a compatible BAMG Weight CNN. Further training is still required.
+- Supported sources of weight tensors are `supervised_models.pt`, `deployment_uniform.pt`, `deployment_terminal.pt`, `pretrain.pt`, and `finetune_*.pt`. The model specification must match exactly. There is no automatic conversion for older residual CNNs with a different architecture.
+- Initialization imports only the weights. It excludes the optimizer, prior update count, Mask CNN, and previous mask. The run records the original file's SHA-256 in `weight_initialization.json` and leaves the source file intact.
+- Use `--resume` to continue **the same interrupted run already started in the new mode**. The command rejects the combination of `--resume` and `--init-weight`.
 
-기하학적 mask는 A나 기준 Weight CNN에 의존하지 않는다. 따라서 mask 생성에
-별도 CNN 추론 또는 기준 Galerkin 계층을 만들지 않는다. 같은 격자의 mask와
-후보 인덱스는 캐시를 공유하여 체크포인트 중복 저장도 줄인다. 실제 student
-계층은 현재 Weight CNN 값으로 다시 구성한다.
+The geometric mask is independent of both A and the reference Weight CNN, so mask generation needs neither CNN inference nor a reference Galerkin hierarchy. Masks and candidate indices for the same grid share a cache, which also reduces duplication in checkpoints. The student hierarchy is rebuilt from the current Weight CNN's values.
 
-## 실행
+## Running the study
 
-저장소 루트에서, 기존 Python 환경을 활성화한 상태로 실행한다. 원본 실험의
-source manifest는 변경하지 말고 **반드시 새 출력 디렉터리**를 사용한다.
-기존 결과를 재현해야 한다면 이전 commit의 별도 checkout을 보관한다.
+Run the following commands from the repository root with the existing Python environment active. Use **a new output directory** to preserve the original study's source manifest. To reproduce earlier results, keep a separate checkout at the earlier commit.
 
 ```bash
 export OMP_NUM_THREADS=1
@@ -48,17 +29,17 @@ export MKL_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1
 export PYTHONUNBUFFERED=1
 
-# Q1 n=15, 7 PDE family: 배선/학습/벤치마크 smoke 확인
+# Smoke-test the pipeline, training, and benchmarking on seven PDE families at Q1 n=15
 python scripts/run_v6_7_bamg_study.py run \
   --config configs/v6_7_bamg_compact_smoke_q1.json \
   --output artifacts/bamg_compact_smoke_q1
 
-# 새 Weight CNN으로 시작: 6→12 cycle + 중간 warm 체크포인트 선택
+# Start a new Weight CNN with 6- then 12-cycle rollouts and intermediate warm checkpoint selection
 python scripts/run_v6_7_bamg_study.py run \
   --config configs/v6_7_bamg_compact_research_q1.json \
   --output artifacts/bamg_compact_warm612_q1
 
-# 새 실험이 중단된 경우: init-weight 없이 재개
+# Resume the interrupted run without passing init-weight
 python scripts/run_v6_7_bamg_study.py run \
   --config configs/v6_7_bamg_compact_research_q1.json \
   --output artifacts/bamg_compact_warm612_q1 \
@@ -66,75 +47,46 @@ python scripts/run_v6_7_bamg_study.py run \
 
 ```
 
-이전 체크포인트의 hidden/depth/activation/geometry/mask_mode 등이 새 설정과
-다르면 명시적으로 거절한다. 설정을 원본 spec에 맞춘 후 새 실험을 준비한다.
-초기값 없이 학습하려면 `--init-weight`를 생략한다. 설정의 updates는 새로
-수행할 학습량이며 warm start라고 자동으로 줄이지 않는다.
-기존 가중치로 시작하려면 최초 `run`에
-`--init-weight artifacts/bamg_research_q1/deployment_terminal.pt`를 추가한다.
+The loader rejects a checkpoint if fields such as `hidden`, `depth`, `activation`, `geometry`, or `mask_mode` differ from the new configuration. Match the configuration to the source model specification before preparing the new study. Omit `--init-weight` to train from scratch. The configured update count specifies the amount of new training, including for a warm start. To initialize from existing weights, add `--init-weight artifacts/bamg_research_q1/deployment_terminal.pt` to the first `run` command.
 
-### 후속 CNN 실험을 위한 체크포인트 확정
+### Freezing the checkpoint for subsequent CNN studies
 
-검증이 완료되고 기준을 통과한 모델이 선택되면, 같은 출력 디렉터리에서 다음 명령을 실행한다.
+Once validation has finished and a model has met the selection criteria, run the following command on the same output directory.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py freeze --output artifacts/bamg_compact_warm612_q1
 ```
 
-이 명령은 후속 CNN 실험에 필요한 `data/research_freeze.json`을 해당 출력 디렉터리에 생성한다.
+This creates `data/research_freeze.json` in the output directory. Subsequent CNN studies require this file.
 
-## 잔차 미세조정과 중간 warm 모델 선택
+## Residual fine-tuning and intermediate checkpoint selection by warm solve time
 
-본실험의 각 uniform/terminal 학습은 같은 지도학습 모델에서 독립적으로 시작한다.
-각각 총 1,000 updates이며, 1–500회는 6 V-cycle, 501–1,000회는 12 V-cycle의
-잔차 손실로 Weight CNN만 학습한다. 기존 mask, smoother, 수렴 tolerance는 유지한다.
-Smoke는 배선 확인용 2 updates(6회, 12회)이며 성능 판단용 학습량이 아니다.
+In the research configuration, the uniform and terminal runs start independently from the same supervised model. Each run trains only the Weight CNN for 1,000 updates, using the residual loss over 6 V-cycles for updates 1–500 and 12 V-cycles for updates 501–1,000. The mask, smoother, and convergence tolerance are fixed. The smoke test uses two updates, one at each rollout length, to check the pipeline. Research performance requires a longer training run.
 
-`warm_validation`은 학습 손실과 별개인 개발용 모델 선택이다.
+`warm_validation` selects checkpoints on development data using a criterion separate from the training loss.
 
-- 본실험은 update 0(지도학습 초기값), 매 100 updates, 마지막 update에서 평가한다.
-  `every: 200`도 설정 가능하다. 마지막 update가 주기의 배수가 아니어도 평가한다.
-- 기존 validation에서 **PDE family × 격자 크기마다 1개**를 case ID 순서로 고정 선택한다.
-  n=31/63 × 7 family = 14개이며 uniform/terminal 모두 같은 A와 RHS를 사용한다.
-  TRAIN과 겹치는 case/operator를 거절한다. Final/OOD에는 접근하지 않는다.
-- 매 평가마다 현재 P와 실제 Galerkin 행렬·분해를 새로 준비한다. Setup은 시간
-  점수에서 제외한다. Untimed warmup 1 cycle 뒤, 같은 RHS를 매번 x=0에서 3회 푼다.
-- 각 측정은 6/12 cycle에서 멈추지 않고
-  `||r|| <= max(1e-12, 1e-8*||r0||)`까지 실행한다. `mg.max_cycles=150` 또는
-  측정당 120초 제한에 걸리면 실패다. 시간 제한은 cycle 사이에서 확인하는 방식이며
-  이미 실행 중인 factorization/cycle을 강제로 중단하는 기능은 아니다.
-- **실패 측정 수가 적은 모델을 먼저 선택**하고, 같으면 case별 반복 중앙값의
-  산술평균 warm 시간으로 비교한다. 실패 측정도 최소 120초의 페널티로 포함한다.
-  동점이면 기존 모델을 유지한다. Fallback 성공을 raw 성공으로 계산하지 않는다.
-- 모든 후보가 실패해도 가장 실패가 적은 후보는 저장하되 `eligible=false`로 표시한다.
-  최종 전체 validation의 기존 실패율 자격 심사는 별도로 유지한다.
-- 평가는 `eval()`과 `no_grad()`로 실행하며 학습 RNG 상태를 복원한다. Warm 시간은
-  미분하지 않는다. 더 긴 rollout의 잔차로 역전파하고, 실제 시간으로 모델을 고른다.
+- The research configuration evaluates at update 0 (the supervised initialization), every 100 updates, and the final update. Setting `every: 200` is also supported. The final update is evaluated even if it falls between scheduled evaluations.
+- In case-ID order, the study selects **one validation operator per PDE family and grid size**. Two grids (n=31 and 63) and seven families yield 14 cases. The uniform and terminal runs use the same matrices A and right-hand sides (RHS). Cases or operators overlapping TRAIN are rejected. Final and OOD cases are held out.
+- Each evaluation builds the current P, its Galerkin matrices, and their factorizations before timing. After one untimed warmup cycle, the benchmark solves the same RHS three times, starting from x=0 each time. The score excludes setup time.
+- Each measurement continues to `||r|| <= max(1e-12, 1e-8*||r0||)`, even when this takes more than the 6 or 12 cycles used in training. Reaching `mg.max_cycles=150` or the 120-second limit per measurement counts as a failure. The code checks the time limit between cycles and allows a factorization or cycle already in progress to finish.
+- **Fewer failed measurements take precedence.** For an equal number of failures, the comparison uses the arithmetic mean across cases of each case's median warm solve time. Each failed measurement receives a penalty of at least 120 seconds. The incumbent wins an exact tie. A solve recovered by fallback does not count as a raw success.
+- If every candidate has failures, the candidate with the fewest failures is saved with `eligible=false`. The full validation set has a separate failure-rate eligibility check.
+- Evaluation uses `eval()` and `no_grad()` and restores the training RNG state. Backpropagation uses residuals from the longer rollouts. Measured warm solve time is used for selection and is never differentiated.
 
-| 파일 (uniform 예시; terminal도 동일) | 용도 |
+| File (uniform run shown, with corresponding files for the terminal run) | Contents and use |
 | --- | --- |
-| `finetune_uniform.pt` | **latest**: 마지막 저장 update의 모델·Adam·RNG·학습 이력. 재개는 항상 여기서 수행 |
-| `finetune_uniform_best_warm.pt` | **best_warm**: 선택된 update의 가중치와 성능·평가 조건. Optimizer 없음 |
-| `deployment_uniform.pt` | 학습 종료 후 **best_warm 가중치**를 내보낸 배포 모델. 최종 benchmark도 이 모델 사용 |
-| `finetune_uniform_warm_validation.json` | 미세조정 종료 후 중간 평가 이력과 선택된 update를 확인하는 작은 보고서 |
+| `finetune_uniform.pt` | The **latest** checkpoint holds the model, Adam optimizer state, RNG state, and training history at the last saved update. Resume always starts here. |
+| `finetune_uniform_best_warm.pt` | The **best_warm** checkpoint holds the weights from the selected update, its performance, and evaluation conditions. It excludes the optimizer. |
+| `deployment_uniform.pt` | The deployment model exports the **best_warm weights** when training finishes. The final benchmark uses this model. |
+| `finetune_uniform_warm_validation.json` | A compact report of the intermediate evaluations and the selected update, available after fine-tuning. |
 
-Latest 안에도 최우수 가중치와 평가 이력을 보관한다. 두 파일 저장 사이 중단이
-생겨도 latest에서 best 파일을 복원할 수 있다. 재개 후 이전 최우수 결과를 유지하며,
-이미 끝난 평가를 반복하지 않는다. Latest 저장 주기(10 updates)와 별개로 평가가
-끝난 update에도 latest를 저장한다. 가장 좋은 모델이 update 0일 수도 있다.
-전체 잔차 궤적·해 벡터·계층 행렬을 중간 평가 기록에 저장하지 않아 큰 파일의
-중복을 피한다. 실행 중 성능 요약은 `Warm validation update=... best_update=...`로 출력된다.
+The latest checkpoint also holds the best weights and evaluation history, so it can restore the best checkpoint if execution stops between the two file writes. Resume retains the previous best and skips completed evaluations. The latest checkpoint is saved every 10 updates and after each evaluation. Update 0 can win. To avoid duplicating large arrays, intermediate evaluation records omit full residual histories, solution vectors, and hierarchy matrices. During the run, summaries appear as `Warm validation update=... best_update=...`.
 
-긴 rollout과 중간 평가 때문에 **오프라인 학습 시간은 늘어난다**. 최종 warm 풀이에
-그 비용이 들어가지는 않는다. 14개 선택용 validation에서 빠르다는 것이 전체
-validation이나 final/OOD의 우위를 보장하지 않는다. 최종 비교는 기존 전체 validation을
-사용하고, 연구 결론은 별도로 보존된 final/OOD로 확인한다.
+The longer rollouts and intermediate evaluations increase **offline training time**. This cost is excluded from the final warm solve time. A faster result on the 14 cases used for checkpoint selection still needs to be evaluated on full validation and final/OOD. Use the existing full validation set for the final development comparison and the separately held-out final/OOD sets to check the research conclusions.
 
-기존 실험은 source/configuration manifest가 달라지므로 그대로 `--resume`하지 않는다.
-새 출력 폴더로 시작하거나 호환되는 가중치만 `--init-weight`로 이전한다.
-기존 자유-mask 설정은 `warm_validation`을 생략하면 종전의 마지막 update 선택을 유지한다.
+Older runs have different source or configuration manifests. Start a new output directory and use `--init-weight` to transfer compatible weights. Direct `--resume` is inappropriate across these runs. Older free-mask configurations retain their original last-update selection when `warm_validation` is omitted.
 
-CNN 없이 compact teacher 라벨만 먼저 만들려면:
+To generate compact teacher labels before training a CNN, run these commands.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py prepare \
@@ -144,25 +96,15 @@ python scripts/run_v6_7_bamg_study.py teacher \
   --output artifacts/bamg_compact_teacher_probe
 ```
 
-## 평가와 범위
+## Evaluation and scope
 
-기존 7개 비교군을 유지하되, 새 모드의 CNN 이름은
-`bootstrap_weight_cnn_supervised`, `bootstrap_weight_cnn_finetuned_uniform`,
-`bootstrap_weight_cnn_finetuned_terminal`이다. `ls_once_C`와 `bootstrap_C`도
-새 모드에서는 **compact support teacher**를 의미하며 설정/manifest에 구분된다.
-과거 자유-mask 결과와 이름만 보고 합치지 않는다.
+The study retains the seven comparison methods. The CNNs in the new mode are `bootstrap_weight_cnn_supervised`, `bootstrap_weight_cnn_finetuned_uniform`, and `bootstrap_weight_cnn_finetuned_terminal`. In this mode, `ls_once_C` and `bootstrap_C` also refer to **compact-support teachers**. Use the configuration and manifest to distinguish them from earlier free-mask results with matching method names.
 
-모델 선택은 기존의 raw warm tolerance solve와 실패율 정책을 유지한다.
-Fallback으로 회복한 사례를 raw 성공으로 바꾸지 않는다. 새 CNN은 기존
-체크포인트를 초기값으로 사용해도 새 validation이 필요하다.
+Model selection retains the existing policy based on raw warm solves to tolerance and failure rate. A solve recovered by fallback is excluded from raw successes. A new CNN needs fresh validation even when it starts from an existing checkpoint.
 
-이번 변경은 고정 support 경로를 끝까지 일치시키는 비교 실험이다.
-Teacher의 LS+ridge, bootstrap 후보의 짧은 잔차 기반 선택은 기존 구현을
-유지한다. 별도로 제안된 LS+energy 공동 목적함수, EM5 기반 추가 테스트 벡터,
-teacher 후보 자체의 full-tolerance 시간 선택을 구현했다고 해석하지 않는다.
-따라서 연결 구조를 고정한 효과를 다른 목적함수 변경과 구분해서 평가할 수 있다.
+This experiment isolates the effect of fixing the support throughout the pipeline. The teacher uses the existing least-squares-plus-ridge objective and selects bootstrap candidates using residuals from short rollouts. The separately proposed joint least-squares-plus-energy objective, additional EM5-based test vectors, and selection of teacher candidates by solve time to full tolerance are outside this experiment.
 
-## 검증
+## Verification
 
 ```bash
 python -m pytest tests/test_bamg_compact.py tests/test_bamg_teacher.py \
@@ -171,8 +113,4 @@ python -m pytest tests/test_bamg_compact.py tests/test_bamg_teacher.py \
   tests/test_bamg_warm_validation.py -ra
 ```
 
-새 검증에는 n=31/63 Q1 bootstrap의 support·9-point 구조·line batching,
-모델 없는 geometry reference, Weight-only 학습과 exact resume,
-옛 checkpoint의 weight-only 초기화, 6→12 cycle의 CLI 실행과 재개, 실패 우선 선택,
-학습 RNG 독립성, 초기/중간/최종 평가, best/latest 분리와 배포 연결이 포함된다.
-이 테스트는 연구 규모에서의 속도 향상 측정이 아니다.
+Tests cover support, the nine-point stencil, and line batching for Q1 bootstrap on n=31 and 63. They also cover the model-free geometric reference, weight-only training and exact resume, weight-only initialization from an older checkpoint, CLI execution and resume across the 6- to 12-cycle schedule, prioritization by failure count, and independence of the training RNG. Checkpoint tests cover initial, intermediate, and final evaluations, separate best and latest checkpoints, and deployment of the selected weights. These tests do not measure research-scale speedup.

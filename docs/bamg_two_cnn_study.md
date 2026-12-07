@@ -1,111 +1,117 @@
-# BAMG teacher와 두 CNN을 사용하는 직접 P 실험
+# Direct prolongation with a BAMG teacher and two CNNs
 
-이 경로는 `cnn-prolongation-bamg-energy-teacher`의 기존 실험을 보존하면서 추가한
-P-only 실험이다. 수치 알고리즘이 만든 연결 mask와 보간값으로 독립적인
-Mask CNN과 Weight CNN을 지도학습한다. 이후 기준 모델과 문제·level별 mask를
-고정하고 Weight CNN만 여러 V-cycle의 잔차로 미세조정한다.
+This P-only experiment complements the existing experiments on
+`cnn-prolongation-bamg-energy-teacher`. A numerical algorithm generates connection masks and
+interpolation weights to supervise two independent networks, the Mask CNN and the Weight CNN.
+The second stage freezes the reference models and each problem's level-specific masks, then
+fine-tunes the Weight CNN using the residuals from several V-cycles.
 
-Full coarsening, coarse 점 위치, classical `line_alt`, pre/post sweep,
-`R=P.T`, 실제 Galerkin `Ac=P.T@A@P`, 최하위 직접 풀이는 유지한다.
-학습하는 것은 CNN 파라미터다. `P`의 보간 가중치는 CNN이 만들어 내는
-출력이며, smoother 자체를 학습하거나 cycle마다 모델을 갱신하지 않는다.
+The solver retains full coarsening, coarse-point locations, classical `line_alt` relaxation,
+pre- and post-smoothing sweeps, `R=P.T`, the Galerkin product `Ac=P.T@A@P`, and a direct solve
+on the coarsest grid. Training adjusts the CNN parameters. The CNN outputs the interpolation
+weights of `P`. The smoother stays classical, and the model parameters are fixed throughout a
+solve.
 
-## Teacher가 만드는 label
+## How the teacher generates labels
 
-Teacher는 별도의 신경망이 아니다. 무작위 초기 오차에 동차 문제의
-line smoothing을 적용하여 쉽게 제거되지 않는 오차 표본을 만든다.
+The teacher is a numerical algorithm. It applies line smoothing to random initial errors in the
+homogeneous problem to obtain samples of the errors that smoothing struggles to remove.
 
 \[
 z_j=S_{\mathrm{line}}^{\nu_j}\xi_j.
 \]
 
-SPD 행렬의 동차 문제 `Az=0`의 정확해는 0이다. 남아 있는 비영 `z_j`는
-정확해가 아니라 아직 제거되지 않은 오차다. 기본 smoothing 예산은
-`{2,4,8}`의 혼합이고, 정규화한 표본을 coarse 값으로 복원하도록 국소
-연결과 signed 가중치를 찾는다.
+For a symmetric positive definite (SPD) matrix, the homogeneous system `Az=0` has the unique
+exact solution zero. Each surviving nonzero `z_j` is an error remaining after smoothing. By
+default, the teacher mixes smoothing budgets from `{2,4,8}`. It finds local connections and
+signed weights that reconstruct the normalized samples from their coarse values.
 
 \[
 \min_{P\in\mathcal C}\frac1m\sum_{j=1}^{m}
 \|z_j-Pz_{c,j}\|_2^2+\mu\|P\|_F^2.
 \]
 
-`mu`는 **teacher P 원소의 제곱합**에 대한 ridge 계수다. Bilinear에
-가까워지게 하는 벌점도, CNN 파라미터의 weight decay도 아니다. 표본의
-가중합을 1로 정규화하여 표본 수를 바꿔도 ridge의 상대 크기가 의도치 않게
-달라지지 않도록 한다. `mu=0`도 비교할 수 있지만, 많은 표본이 서로 비슷하면
-국소 최소제곱의 rank가 부족할 수 있다. 표본 수, 자유변수에 대한 design의
-rank·조건수, held-out 오차를 함께 확인해야 한다.
+`mu` is the ridge coefficient on **the sum of squared entries of the teacher's P**. It penalizes
+neither the distance to bilinear interpolation nor the magnitude of the CNN parameters. The
+sample weights sum to 1 so that changing the sample count does not inadvertently change the
+relative strength of the ridge term. The comparison can include `mu=0`. When many samples are
+similar, the local least-squares problem may be rank deficient. Check the sample count, the rank
+and condition number of the design matrix for the free variables, and the held-out error
+together.
 
-예를 들어 fit 표본의 coarse 값이 항상 `(1,1)`이면 `(0.5,0.5)`와 `(3,-2)`가
-모두 1을 복원한다. 새로운 값 `(1,1.01)`에서는 각각 1.005와 0.98을 출력한다.
-두 가중치의 제곱합은 0.5와 13이다. Ridge는 이런 큰 상쇄 가중치를 억제하지만
-전체 multigrid의 수렴을 보장하지는 않는다.
+For example, if the coarse values in every fit sample are `(1,1)`, both `(0.5,0.5)` and `(3,-2)`
+reconstruct 1. Given new coarse values `(1,1.01)`, the two pairs return 1.005 and 0.98,
+respectively. Their squared weights sum to 0.5 and 13. Ridge regularization discourages large
+weights that cancel one another. Convergence of the full multigrid solver still requires
+separate evaluation.
 
-연결 탐색은 제한된 국소 후보에서의 greedy 탐색이다. 전역 최적 P를
-구했다고 해석하지 않는다. Label은 해당 coarse column에 대응하는
-**이진 mask와 P 값**이며, scalar reward를 P의 정답으로 사용하지 않는다.
+The teacher searches greedily over a limited set of local connections, so it does not establish
+a globally optimal P. The labels consist of **a binary mask and the corresponding P entries**
+indexed by coarse column. No scalar reward serves as the target P.
 
-초기 LS 구성 뒤 계층을 만들고 오차 표본을 개선하여 다시 구성하는 것이
-여기서의 bootstrap이다. `setup_passes=2`는 초기 구성 1회와 개선 구성 1회를
-뜻한다. Smoothing sweep 수나 학습 V-cycle 수와는 별개다. 다중 level의
-낮은 모드는 다음 generalized eigenproblem을 사용한다.
+Bootstrap here means building an initial least-squares (LS) hierarchy, improving the error
+samples, and rebuilding the hierarchy. `setup_passes=2` means one initial construction and one
+refinement. This count is independent of the number of smoothing sweeps and the number of
+V-cycles used in training. The multilevel low modes come from the following generalized
+eigenproblem.
 
 \[
 H_0=I,\quad H_{l+1}=P_l^TH_lP_l,\quad
 A_{l+1}=P_l^TA_lP_l,\quad A_Lv=\lambda H_Lv.
 \]
 
-모드를 위로 보간하고 eigen-residual을 개선한다. 별도로 현재 MG가 남기는
-hard error를 추가할 수 있다. Fit, teacher 후보 선택, 독립 audit의 표본을
-구분한다. Bootstrap 횟수가 늘었다는 이유만으로 개선을 주장하지 않고
-선택용 TRAIN probe에서 가장 좋은 유효 후보를 보존한다. Eigen enrichment를
-끄면 adaptive LS 변형으로 표기한다. 이는 fixed-coarsening/P-only 실험이며
-BAMG 논문 전체의 재현이나 최단시간 보장은 아니다.
+The teacher interpolates the modes back to finer levels and refines them to reduce the
+eigenproblem residual. It can also add difficult error components left by the current multigrid
+hierarchy. The fit, teacher-candidate selection, and independent audit each use separate
+samples. The teacher retains the best valid candidate on the TRAIN selection probes. Additional
+bootstrap passes do not by themselves demonstrate improvement. Disabling eigenvector enrichment
+gives an adaptive LS variant. This fixed-coarsening, P-only experiment implements part of BAMG
+and offers no guarantee of minimum solve time.
 
-## 두 CNN과 직접 출력
+## The two CNNs and their outputs
 
-두 CNN은 파라미터와 가변 상태를 공유하지 않으며 각각 여러 level에서
-재사용한다. Mask CNN은 행렬 특징에서 후보별 logits를 출력한다. 유효한
-non-injection 후보의 teacher mask에 분류 손실을 주므로 hard top-k를 통과하는
-미분은 필요 없다. Weight CNN은 행렬 특징과 결정된 mask를 입력받아 직접
-signed 보간값을 생성한다.
+The networks have separate parameters and mutable state. Each network is reused across grid
+levels. The Mask CNN takes matrix features and returns one logit per candidate. A classification
+loss compares the logits with the teacher mask at valid, non-injection candidates, so training
+does not require derivatives through hard top-k selection. The Weight CNN takes the matrix
+features and the selected mask and directly predicts signed interpolation weights.
 
-기본 구조는 각 모델에 hidden width 8의 3×3 convolution 5개와 별도의
-1×1 출력 head 1개다. 따라서 설정의 `depth=5`는 총 convolution 6개를
-뜻한다. 행렬 특징 10개에 x/y coarse phase와 경계 행합 3개를 추가하여
-Mask CNN 입력은 13채널이다. 기본 `mask_mode=early`의 Weight CNN은
-16개 mask 채널을 더해 29채널을 받는다. 출력은 각각 후보 16슬롯이다.
-Mask CNN은 3,424개, Weight CNN은 4,576개 파라미터다. 1단계에서는
-합계 8,000개를, 2단계에서는 4,576개만 학습한다. 고정 reference Weight CNN을
-포함한 배포 파라미터 복사본은 합계 12,576개다.
+Each model has five 3×3 convolutions with hidden width 8 and a separate 1×1 output head. Thus
+`depth=5` specifies six convolutions in total. The Mask CNN takes 13 channels, comprising 10
+matrix features and three geometric features for the x and y coarse-grid phases and the boundary
+row-sum target. With the default `mask_mode=early`, the Weight CNN takes an additional 16 mask
+channels, for a total of 29. Each network outputs 16 candidate slots. The Mask CNN has 3,424
+parameters and the Weight CNN has 4,576. Stage 1 trains all 8,000 parameters. Stage 2 trains
+only the 4,576 Weight CNN parameters. Counting the frozen reference copy of the Weight CNN,
+deployment stores 12,576 parameters across the model copies.
 
 \[
 P_l=\operatorname{Project}_{\mathcal C(S_l)}
 \bigl(S_l\odot g_\theta(X(A_l),S_l)\bigr).
 \]
 
-국소 16개 후보 중 bilinear 값이 0이던 유효 연결도 선택할 수 있다.
-기본 연결 예산은 `k=4`, 비교 옵션은 `k=8`이다. 경계에서는 유효 후보 수로
-제한하고 coarse 대표점은 정확한 identity injection으로 고정한다.
-Bilinear에 delta를 더하지 않는다. 경계 행합은 geometry 제약이며,
-eliminated Dirichlet 경계의 모든 행에 합 1을 강제하지 않는다. 최종 가중치는
-row-L1 cap을 만족시킨다. 선택된 값이 0이 되어도 연결을 삭제하지 않는다.
-`Project`는 행합을 보존하면서 균등한 feasible 행을 중심으로 zero-sum
-성분을 줄이는 radial feasibility retraction이다. Euclidean 최근접 투영이라고
-주장하지 않는다. Teacher의 제약 LS와 CNN의 이 decoder는 같은 feasible
-제약을 사용하지만 최적화 알고리즘 자체는 다르다.
+The 16 local candidates include valid connections whose bilinear weight would be zero. The
+default connection budget is `k=4`, with `k=8` available for comparison. Boundary rows are
+limited to their valid candidates, and coincident coarse points use exact identity injection.
+The CNN predicts the weights directly, without adding a correction to bilinear values. Geometry
+determines boundary row sums after Dirichlet elimination, so some row sums are below 1. The
+final weights obey a row-L1 cap. A selected connection remains in the support even when its
+weight is zero. `Project` is a radial feasibility retraction. It preserves the row sum and
+shrinks the zero-sum component toward a uniform feasible row. It does not compute the Euclidean
+nearest-point projection. The constrained LS teacher and the CNN decoder satisfy the same
+feasibility constraints using different algorithms.
 
-기존 행렬 특징은 local stencil의 요약이다. 실제 coarse 행렬의 모든 먼
-결합을 CNN 입력으로 보존한다는 의미는 아니다. Solver의 residual,
-Galerkin 및 classical smoothing에는 실제 전체 sparse 행렬을 사용한다.
-`hierarchy.feature_coverage`에는 level별 9점 stencil 밖의 저장/실제 비영
-연결 수와 그 결합의 상대 Frobenius 크기를 기록한다.
+The matrix features summarize a local stencil and may omit distant couplings in a coarse matrix.
+The solver uses the entire sparse matrix for residuals, Galerkin products, and classical
+smoothing. For each level, `hierarchy.feature_coverage` records how many couplings outside the
+nine-point stencil are stored, how many are numerically nonzero, and their relative Frobenius
+norm.
 
-## 기준 계층과 실제 계층
+## Reference and working hierarchies
 
-1단계가 끝나면 Mask CNN `phi_ref`와 Weight CNN `theta_ref`의 완전한
-고정 복사본을 만든다. 같은 root A에 대해 다음 기준 계층에서 mask를
-한 번 결정한다.
+After stage 1, the algorithm freezes complete copies of the Mask CNN (`phi_ref`) and Weight CNN
+(`theta_ref`). For a given root matrix A, it determines each level's mask once using the
+following reference hierarchy.
 
 \[
 S_l=\operatorname{topk}(f_{\phi_{ref}}(X(A_{ref,l}))),\quad
@@ -114,7 +120,7 @@ g_{\theta_{ref}}(X(A_{ref,l}),S_l)),\quad
 A_{ref,l+1}=P_{ref,l}^TA_{ref,l}P_{ref,l}.
 \]
 
-2단계의 실제 계층은 저장한 `S_l`과 현재 학습용 `theta`로 새로 만든다.
+Stage 2 builds a new working hierarchy from the stored `S_l` and the current trainable `theta`.
 
 \[
 A_0=A,\qquad
@@ -122,22 +128,24 @@ P_l=\operatorname{Project}(S_l\odot g_\theta(X(A_l),S_l)),\qquad
 A_{l+1}=P_l^TA_lP_l.
 \]
 
-따라서 `theta`가 변하면 실제 coarse A와 line/coarse 분해도 바뀐다.
-하지만 같은 root A·같은 level의 mask는 변하지 않는다. 서로 다른 문제나
-서로 다른 level의 mask가 다른 것은 정상이다. 한 K-cycle rollout과 실제
-풀이의 여러 cycle/RHS에서는 만들어 놓은 계층을 재사용한다.
+When `theta` changes, the working coarse operators and their line and coarsest-grid
+factorizations change as well. The mask for a given root A and level stays fixed. Different
+problems or levels can have different masks. The solver reuses a constructed hierarchy
+throughout a rollout of K cycles and across multiple cycles or right-hand sides (RHS) in a
+solve.
 
-새로운 A에서도 동일한 고정 reference pass로 mask를 만들고 최종 Weight CNN으로
-실제 계층을 만든다. 새 A의 teacher label은 필요 없다. 배포에는
-`phi_ref`, `theta_ref`, 최종 `theta`와 생성 규칙이 모두 필요하다.
-`theta_ref`는 재현용 고정 복사본이며 세 번째 학습 모델이 아니다.
+For a new A, the same frozen reference pass produces the masks, and the final Weight CNN builds
+the working hierarchy. Deployment requires `phi_ref`, `theta_ref`, the final `theta`, and the
+hierarchy-construction rules. It requires no teacher labels for the new A. `theta_ref` is a
+frozen copy used to reproduce the reference pass. Only two models are trained.
 
-## 잔차 학습의 의미
+## Residual-based training
 
-2단계는 정답 P 없이 실제 solver를 미분한다. P, 실제 Galerkin,
-하위 level Weight CNN, classical line 연산, 최하위 solve를 통한 gradient를
-유지한다. Mask 생성 경로만 고정한다. `b=0, x0=e`를 사용하는 probe의
-초기 잔차는 `r0=-Ae`이며 오차 norm으로 대신 정규화하지 않는다.
+Stage 2 differentiates through the actual solver without target P labels. Gradients pass through
+P, the Galerkin products, the Weight CNN at coarser levels, the classical line operations, and
+the coarsest solve. Only the mask-generation path is frozen. For a probe with `b=0, x0=e`, the
+initial residual is `r0=-Ae`. Its norm supplies the normalization denominator, which differs
+from the initial error norm.
 
 \[
 q_k=\frac{\|r_k\|_2}{\|r_0\|_2},\qquad
@@ -145,31 +153,34 @@ q_k=\frac{\|r_k\|_2}{\|r_0\|_2},\qquad
 \omega_k\log(\max(q_k,\epsilon))\right].
 \]
 
-기본값 `uniform`은 `omega_k=1/K`다. `K=3`이면 각각 1/3,
-`K=6`이면 각각 1/6이다. 필수 비교 `terminal`은 마지막 항만 1이며,
-마지막 잔차까지 수행한 모든 cycle을 통한 역전파는 유지한다. `omega`는
-사람이 정한 cycle 손실 설정으로, teacher 표본 가중치나 P 원소와 다르다.
-두 방식은 동일한 초기 모델·reference mask·데이터·학습 예산에서 비교하고
-손실 숫자의 크기가 아니라 실측 validation warm 수렴시간으로 선택한다.
+The default `uniform` weighting sets `omega_k=1/K`, giving each cycle weight 1/3 for `K=3` and
+1/6 for `K=6`. The required `terminal` comparison gives only the final term weight 1. Gradients
+from the final residual still pass through every preceding cycle. `omega` is a user-specified
+cycle-loss weight, distinct from the teacher's sample weights and the entries of P. Both runs
+use the same initial model, reference masks, data, and training budget. Selection uses the
+measured warm time to convergence on validation, since the numerical scales of the two losses
+can differ.
 
-학습의 `K=3→6`은 시작 예산이다. 더 긴 rollout과 tolerance solve에서
-정체·발산을 확인해야 한다. 처음부터 수렴한 probe는 나누기 전에 분기하고,
-NaN·발산·실패를 결과에서 제외하지 않는다. 고정 mask의 연결 수는 `theta`와
-무관하므로 연결 수 비용항은 기본 손실에서 사용하지 않는다.
+The training schedule `K=3→6` is an initial rollout budget. Check for stagnation and divergence
+on longer rollouts and solves to tolerance. The implementation handles already-converged probes
+before dividing by the initial residual. NaNs, divergence, and failures stay in the results. The
+fixed masks give the same connection count for every `theta`, so the default loss omits a
+connection-count cost.
 
-## 시간 측정과 해석
+## Timing and interpretation
 
-주 선택 목표는 준비된 계층에서
-`||r|| <= max(1e-12, 1e-8*||r0||)`에 도달하는 **warm RHS=1 시간**이다.
-Warm에는 실제 cycle, RHS-dependent 작업, residual과 종료 검사가 들어간다.
-Reference pass, CNN, P/Ac assembly, line/coarse 분해는 setup에 들어간다.
-Cold는 A의 mask·계층 cache가 없는 상태에서 setup과 solve를 합한다.
-모델 로드와 프로세스 최초 실행 비용의 포함 여부는 실행 보고서에 명시한다.
+The primary selection metric is **warm RHS=1 time** to `||r|| <= max(1e-12, 1e-8*||r0||)` with a
+prepared hierarchy. Warm timing includes the cycles, RHS-dependent work, residual calculations,
+and stopping checks. Setup includes the reference pass, CNN inference, P and Ac assembly, and
+line and coarsest-grid factorizations. Cold timing adds setup and solve time with no mask or
+hierarchy cached for A. The run report specifies whether timing includes model loading and
+first-use process overhead.
 
-같은 A의 순차 RHS 재사용은 `setup + sum(solve_j)`다. 동시에 푸는
-batched RHS=4/16과 구분한다. Numerical teacher를 solver로 비교할 때는
-teacher 구축 비용도 해당 방법의 cold/setup에 포함한다. Offline 학습과
-label 생성 비용을 learned online setup과 섞지 않는다.
+Solving successive right-hand sides for one A costs `setup + sum(solve_j)`. A batched RHS=4/16
+experiment solves multiple right-hand sides simultaneously. When the numerical teacher itself is
+benchmarked as a solver, its construction time counts toward that method's cold/setup time.
+Offline training and label generation are accounted for separately from online setup of the
+learned solver.
 
 \[
 \rho_k=\frac{\|r_{k+1}\|}{\|r_k\|},\qquad
@@ -177,42 +188,45 @@ v_k=\frac{1-\rho_k}{\Delta t_k},\qquad
 G_k=\frac{-\log\rho_k}{\Delta t_k}.
 \]
 
-`rho`는 인접 cycle의 잔차 배율이고 `q`는 초기 잔차 대비 값이다.
-`rho>1`이면 progress rate는 음수다. Trajectory log rate는
-`log(||r0||/||rK||)/sum(dt_k)`다. Rate를 기록했다는 이유만으로 해당 rate로
-학습했다고 표시하지 않는다. 측정 시간을 상수로 두는 시간 가중 손실도
-wall clock 자체를 미분하는 것은 아니다.
+`rho` is the residual ratio between consecutive cycles. `q` is the residual ratio relative to
+the initial residual. When `rho>1`, the progress rate is negative. The log rate over the
+trajectory is `log(||r0||/||rK||)/sum(dt_k)`. Logging a rate does not imply that the rate was
+the training objective. A time-weighted loss that uses measured times as constants does not
+differentiate wall-clock time.
 
-예를 들어 매 cycle `rho=0.8`, 1 ms이면 상대 감소율은 0.2/ms지만
-상대 tolerance 1e-8에 83 cycle, 83 ms가 필요하다. `rho=0.25`, 4 ms이면
-0.1875/ms여도 14 cycle, 56 ms다. Cycle별 rate 순위는 실제 수렴시간
-순위를 보장하지 않는다. 실패를 포함한 전체 cohort와 성공률을 함께 보고하며,
-성공 case만 모아 속도 우위를 주장하지 않는다.
+For example, a cycle with `rho=0.8` that takes 1 ms has a relative reduction rate of 0.2/ms.
+Reaching a relative tolerance of 1e-8 takes 83 cycles, or 83 ms. A cycle with `rho=0.25` that
+takes 4 ms achieves 0.1875/ms and reaches the same tolerance in 14 cycles, or 56 ms. Per-cycle
+progress rates can therefore rank the solvers differently from measured time to tolerance.
+Report the full cohort, including failures, alongside the success rate. A speed advantage
+measured only on successful cases does not establish an advantage for the full cohort.
 
-## 검증 범위와 추가 실험
+## Validation scope and additional experiments
 
-비교군은 bilinear, EM5, one-pass LS, bootstrap teacher, 두 CNN 지도학습,
-동일 mask에서의 uniform 미세조정과 terminal 미세조정이다. Final/OOD는
-모델 선택에 사용하지 않는다. Raw 수렴과 fallback을 쓴 배포 수렴을
-구분하여 fallback의 성공을 learned P 자체의 성공으로 세지 않는다.
+The comparison includes bilinear interpolation, EM5, one-pass LS, the bootstrap teacher,
+supervised training of both CNNs, and uniform or terminal fine-tuning on the same masks. Model
+selection uses development data and excludes final/OOD results. Report raw convergence and
+deployment convergence with fallback separately, so that a successful fallback is attributed to
+the fallback solver.
 
-CNN 크기는 Mask와 Weight 각각 독립 설정한다. Mask만 축소, Weight만 축소,
-둘 다 축소를 별도 실험으로 비교한다. 기본 Weight CNN은 mask를 입력받으므로
-같은 level의 Mask→Weight 실행에는 순서 의존성이 있다. 병렬 추론은
-architecture와 backend를 바꾸는 별도 실험이며, 두 CNN의 시간이 하나와
-같다고 가정하지 않는다. 이 변경은 주로 setup에 영향을 준다.
+The sizes of the Mask and Weight CNNs are independently configurable. Compare reductions in the
+Mask CNN alone, the Weight CNN alone, and both networks as separate experiments. The default
+Weight CNN consumes the mask, so the Mask→Weight evaluations on a given level must run in order.
+Parallel inference requires a separate architecture and backend experiment. Timing both networks
+requires measurement. Architecture changes primarily affect setup.
 
-작은 수치 테스트와 smoke는 수학적 계약과 실행 경로를 확인한다.
-모든 A에서 수렴하거나 EM5/bilinear보다 빠르다는 증명이 아니다.
-대규모 teacher 생성·장시간 학습, final/OOD, architecture sweep,
-병렬 추론의 성능 결과는 실제로 실행한 경우에만 보고한다.
+Small numerical tests and smoke runs check the mathematical requirements and exercise the
+execution path. They cannot establish convergence for every A or a speed advantage over EM5 or
+bilinear interpolation. Report performance for large-scale teacher generation, long training
+runs, final/OOD tests, architecture sweeps, and parallel inference only after running the
+corresponding experiment.
 
-## 실행
+## Running the study
 
-명령은 저장소 루트에서 실행한다. 기본 CLI는 CPU CSR/FP64 경로이며
-`coarsest_n=3`을 사용한다. GPU 및 다른 terminal 크기의 성능을 검증한
-경로로 해석하지 않는다. 아래 thread 설정은 BLAS와 Torch의 CPU 경쟁을
-제한한다. Torch thread 수는 JSON에도 명시한다.
+Run the commands from the repository root. The default CLI uses the CPU CSR/FP64 path with
+`coarsest_n=3`. GPU performance and other terminal grid sizes require separate validation. The
+thread settings below limit competition for CPU resources between BLAS and Torch. The JSON
+configuration also specifies the number of Torch threads.
 
 ```bash
 python -m pip install -e '.[dev]'
@@ -226,9 +240,10 @@ python scripts/run_v6_7_bamg_study.py run \
   --config configs/v6_7_bamg_smoke.json --output artifacts/bamg_smoke
 ```
 
-`run`은 prepare→teacher→pretrain→freeze-masks→uniform/terminal
-finetune→diagnose→validation benchmark를 실행한다. Final/OOD를 자동으로
-열지 않는다. 단계별 실행은 다음과 같다.
+`run` prepares the data, generates teacher labels, pretrains the CNNs, freezes the masks,
+fine-tunes with uniform and terminal losses, runs diagnostics, and benchmarks on validation.
+Final/OOD evaluation is a separate invocation. To run the stages individually, use the commands
+below.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py prepare \
@@ -241,33 +256,33 @@ python scripts/run_v6_7_bamg_study.py diagnose --output artifacts/bamg_smoke
 python scripts/run_v6_7_bamg_study.py benchmark --output artifacts/bamg_smoke
 ```
 
-한 run에 전체 실행과 단계별 실행을 중복 적용하지 않는다. 중단한 단계에는
-`--resume`을 붙인다. `diagnose`와 최종 선택을 잠그는 `freeze`에는 이 옵션이
-없다. 소스·환경·설정·label·reference가 달라졌으면 같은 run을 재개하지 않고
-새 output 디렉터리를 사용한다. 실패 checkpoint를 성공 run처럼 자동 재개하지
-않는다. 학습 checkpoint에는 모델, optimizer, 진행 횟수, RNG와 provenance가
-들어가며 fine-tune checkpoint에는 기준 모델과 고정 mask도 포함된다.
+Choose either the full command or the individual stages for each run. Add `--resume` to continue
+an interrupted stage. `diagnose` and `freeze` (which locks the final selection) do not accept
+this option. Use a fresh output directory if the source, environment, configuration, labels, or
+reference models have changed. A failed checkpoint cannot automatically resume as a successful
+run. Training checkpoints store the models, optimizer, update count, RNG state, and provenance.
+Fine-tuning checkpoints also include the reference models and frozen masks.
 
-| 설정 | Smoke | Research P1 / Q1 |
+| Setting | Smoke | Research P1 / Q1 |
 | --- | --- | --- |
 | TRAIN | n=7, 7 families × 1 | n=15/31/63/127, 7 families × 10 = 280 A |
 | Validation | n=7, 7 families × 1 | n=31/63, 7 families × 4 = 56 A |
-| Fit / selection / audit 벡터 | 각각 16 | 각각 32 |
-| Teacher setup pass / μ | 2 / 1e-6 | 2 / 1e-6 |
-| 지도학습 updates | 2 | 2,000 |
-| 각 미세조정 updates | 2 | 1,000 |
-| K 전환 | 첫 update K=3, 이후 K=6 | 첫 500 update K=3, 이후 K=6 |
-| 지도 손실 α_mask / α_weight / α_action | 1 / 1 / 0.1 | 1 / 1 / 0.1 |
-| Benchmark 반복 | 1 | 3 |
-| solve timeout / 실패 시간 벌점 | 30 s / 30 s | 120 s / 120 s |
-| 모델 선택 허용 실패율 | 0 | 0 |
+| Fit / selection / audit vectors | 16 each | 32 each |
+| Teacher setup passes / μ | 2 / 1e-6 | 2 / 1e-6 |
+| Supervised updates | 2 | 2,000 |
+| Updates per fine-tuning run | 2 | 1,000 |
+| K schedule | K=3 on the first update, then K=6 | K=3 for the first 500 updates, then K=6 |
+| Supervised loss α_mask / α_weight / α_action | 1 / 1 / 0.1 | 1 / 1 / 0.1 |
+| Benchmark repetitions | 1 | 3 |
+| Solve timeout / time penalty for failure | 30 s / 30 s | 120 s / 120 s |
+| Permitted failure rate for model selection | 0 | 0 |
 
-지도 손실은 level별 동일 비중, 각 level의 learnable row별 동일 비중이다.
-BCE는 행의 valid 후보를 평균하고, P MSE는 선택된 후보를 평균하며
-teacher 행 L1 norm과 1 중 큰 값으로 오차 크기를 정규화한다.
-Action 항은 teacher test vector에 대한 보간 차이를 평가한다.
-미세조정은 random/smoothed/detached hard error probe를 각각 1개씩 사용하며
-Adam learning rate는 1e-4다. 지도학습 Adam learning rate는 1e-3이다.
+The supervised loss gives each level equal weight and weights all learnable rows equally within
+a level. Binary cross-entropy (BCE) averages over valid candidates in a row. The P mean squared
+error (MSE) averages over selected candidates after scaling each error by the larger of 1 and
+the teacher row's L1 norm. The action term measures the difference in interpolation on teacher
+test vectors. Fine-tuning uses one random, one smoothed, and one detached hard-error probe per
+update. The Adam learning rate is 1e-4 for fine-tuning and 1e-3 for supervised training.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py run \
@@ -276,86 +291,90 @@ python scripts/run_v6_7_bamg_study.py run \
   --config configs/v6_7_bamg_research_q1.json --output artifacts/bamg_research_q1
 ```
 
-P1과 Q1은 별도 run이며 기존 7개 family를 유지한다. Research를 실행하기
-전에 작은 격자에서 teacher의 case당 시간·sparse 저장량, 각 K의 update당
-시간을 측정한다. 예상 offline 시간은 크기별 case 수×teacher 평균 시간과
-2,000개의 지도 update 및 각 1,000개의 미세조정 update 시간을 합해 산정한다.
-Validation도 56 A×7방법×3반복이며 numerical teacher를 다시 구성하므로
-그 비용을 포함해야 한다. 작은 smoke 시간만으로 n=127/255의 비용을
-선형 외삽하지 않는다. Sparse nnz·operator complexity·저장 바이트 예산은
-명시적으로 검사한다. 저장 바이트는 전체 프로세스 peak memory와 다르며,
-process memory 관측치는 별도로 읽어야 한다.
+P1 and Q1 run separately and use the same seven families. Before a research run, measure teacher
+time and sparse storage per case on small grids, as well as update time for each K. To estimate
+offline time, multiply the number of cases at each size by its average teacher time, then add
+the costs of 2,000 supervised updates and 1,000 updates per fine-tuning run. Validation covers
+56 A × 7 methods × 3 repetitions and rebuilds the numerical teacher, so include that cost. A
+linear extrapolation from a small smoke run is insufficient to estimate the cost at n=127/255.
+The implementation explicitly checks the budgets for sparse nonzeros (nnz), operator complexity,
+and storage bytes. Track process memory separately. Sparse storage bytes measure only part of
+peak process memory.
 
-Validation에서 선택을 완료한 뒤 final/OOD가 필요할 때만 실행한다.
+Run the following commands after validation-based selection is complete, and only when final/OOD
+results are needed.
 
 ```bash
 python scripts/run_v6_7_bamg_study.py freeze --output artifacts/bamg_research_p1
 python scripts/run_v6_7_bamg_study.py evaluate-final --output artifacts/bamg_research_p1
 ```
 
-기존 연구의 holdout claim/freeze 규칙을 그대로 사용한다. Final/OOD 결과로
-다시 학습·선택하지 않는다. 허용 실패율을 만족한 learned 후보가 없으면
-freeze를 성공시킨 것처럼 처리하지 않는다.
+The existing study's holdout claim and freeze rules apply. Training and model selection end
+before final/OOD evaluation. If no learned candidate satisfies the permitted failure rate, the
+freeze cannot be reported as successful.
 
-## 결과 파일과 구현 범위
+## Output files and implementation scope
 
-| 파일 | 용도 |
+| File | Purpose |
 | --- | --- |
-| `configuration.json`, `study_manifest.json`, `fixed_classical.json` | 설정·소스·환경·고정 비교 기준 |
-| `data/development_manifest.json` | operator 기준 TRAIN/validation 분리 |
-| `teacher/train/*.pt`, `teacher/index.json` | 수치 teacher 계층·label·진단 및 digest |
-| `pretrain.pt`, `supervised_models.pt` | 재개용 지도학습 상태와 두 CNN |
-| `reference.pt`, `frozen_masks.json` | 고정 기준 모델·문제별 mask 및 digest |
-| `finetune_uniform.pt`, `finetune_terminal.pt` | 같은 mask에서의 재개용 미세조정 상태 |
-| `deployment_uniform.pt`, `deployment_terminal.pt` | teacher 없이 새로운 A를 처리하는 배포 패키지 |
-| `benchmark.json` | raw/deployed, setup/warm/cold, 순차 RHS 및 validation 선택 |
-| `diagnostics.json` | 모델 크기, μ/ω, synthetic 손실/rate 비교 |
+| `configuration.json`, `study_manifest.json`, `fixed_classical.json` | Configuration, source, environment, and fixed comparison baseline |
+| `data/development_manifest.json` | Operator-level TRAIN/validation split |
+| `teacher/train/*.pt`, `teacher/index.json` | Numerical teacher hierarchies, labels, diagnostics, and digests |
+| `pretrain.pt`, `supervised_models.pt` | Resumable supervised training state and the two CNNs |
+| `reference.pt`, `frozen_masks.json` | Frozen reference models, masks for each problem, and digests |
+| `finetune_uniform.pt`, `finetune_terminal.pt` | Resumable fine-tuning state for both losses using the same masks |
+| `deployment_uniform.pt`, `deployment_terminal.pt` | Deployment packages for new A without teacher labels |
+| `benchmark.json` | Raw and deployed results, setup/warm/cold timing, sequential RHS, and validation-based selection |
+| `diagnostics.json` | Model sizes, μ/ω, and comparisons of synthetic losses and progress rates |
 
-Benchmark는 모델이 메모리에 로드된 상태를 가정한다. Cold setup에는
-새 reference pass를 포함하지만 모델 파일 로드는 포함하지 않는다.
-RHS=1/4/16 결과는 **순차 재사용**이고 simultaneous batched 측정은 아니다.
-실패에는 사전 설정한 시간 벌점을 적용하며 case별 반복 median 뒤 전체
-cohort 평균을 계산한다. Raw 성공률을 먼저 충족한 후보 사이에서 warm RHS=1
-시간으로 선택한다. Deployed 경로는 별도 bilinear fallback 준비 비용과
-실제 growth rejection/stagnation tail 비용을 기록한다.
+The benchmark assumes the models are already in memory. Cold setup includes a fresh reference
+pass and excludes loading the model files. RHS=1/4/16 results measure **sequential reuse** of
+one hierarchy. Simultaneous batched solves require a separate measurement. Failures receive a
+predefined time penalty. The benchmark takes the median across repetitions within each case,
+then averages those medians across the full cohort. Among candidates meeting the required raw
+success rate, it selects by warm RHS=1 time. The deployed path records the separate cost of
+preparing the bilinear fallback and the actual costs incurred when a residual increase triggers
+rejection or stagnation triggers a fallback for the remaining cycles.
 
-`mask_mode=late|none`, 각 CNN의 depth/hidden 변경, k=8, μ=0,
-벡터 예산 변경은 명시적인 새 config/run으로 비교할 수 있다. Low-level API는
-고정 mask LS label 재적합과 Weight CNN warmup, custom cycle 가중,
-detached deployment 시간으로 나눈 상대/log progress 손실을 지원한다.
-주 CLI 실험은 uniform/terminal 비교다. 시간 가중 옵션은 `time_profile`에
-snapshot ID, `measurement=deployment_cycle`, `backend=scipy_fp64_cpu`,
-`dtype=torch.float64`, k, 두 모델 spec, 측정 hardware, cycle seconds와
-유효 update 예산을 요구하며 불일치를 거부한다. 본 기본 run은 rate 학습을
-수행하지 않는다.
+Separate configurations and runs can compare `mask_mode=late|none`, changes in each CNN's depth
+or hidden width, k=8, μ=0, and different vector budgets. The low-level API supports refitting LS
+labels on frozen masks, warming up the Weight CNN, custom cycle weights, and losses based on
+relative or logarithmic progress divided by detached deployment times. The main CLI experiment
+compares uniform and terminal weighting. The time-weighted option checks `time_profile` for a
+snapshot ID, `measurement=deployment_cycle`, `backend=scipy_fp64_cpu`, `dtype=torch.float64`, k,
+both model specifications, the hardware used for measurement, cycle durations in seconds, and
+the update budget for which the profile is valid. It rejects mismatches. The default run does
+not train on a progress rate.
 
-`support_mode=fixed_bilinear`는 기하학적 bilinear 연결만 유지하면서 Weight
-CNN의 직접 출력값을 학습하는 별도 대조 실험이다. Teacher 지도학습은 동일하게
-수행하고 reference 생성에서 Mask CNN의 선택을 사용하지 않는다. 기본값은
-`learned`이며 두 조건은 각각 새 run으로 비교한다. Fixed-bilinear 모드도
-bilinear 값에 보정량을 더하지 않는다.
+`support_mode=fixed_bilinear` is a separate control. It restricts the Weight CNN to geometric
+bilinear connections and trains it to predict the interpolation weights directly. Supervision
+still uses the teacher, and building the reference hierarchy bypasses Mask CNN selection. The
+default is `learned`. Compare the two settings in separate new runs. The fixed-bilinear setting
+also predicts weights directly, without adding a correction to bilinear values.
 
-Stage1 student 분포 teacher refresh, GPU 병렬 실행 및 architecture 자동 sweep은 기본 CLI가 실행한 비교군으로
-표시하지 않는다. `late|none` 모델이 존재한다는 것이 병렬 성능 검증을
-완료했다는 뜻은 아니다. 이 문서의 research 명령은 재현 예산이며
-장시간 학습 또는 final/OOD의 성능 결과를 대신하지 않는다.
+The default CLI comparisons exclude refreshing teacher labels on the stage 1 student
+distribution, parallel GPU execution, and automatic architecture sweeps. The availability of
+`late|none` models alone provides no measurement of parallel performance. The research commands
+in this document specify budgets for reproducibility. Actual long-run training and final/OOD
+scores require completed runs.
 
-## 회귀 검증
+## Regression checks
 
 ```bash
 python -m pytest -ra
 ```
 
-Source provenance를 검사하는 기존 테스트는 새 Python 파일의 추가도
-변경으로 감지한다. 전체 회귀 및 smoke 실행 중에는 소스를 수정하지 않는다.
-검증에서 관측한 실제 결과는 별도 실행 보고서에 기록한다.
+The existing source-provenance tests detect additions of Python files as source changes. Keep
+the source fixed during the full regression suite and smoke runs. Record the observed results in
+a separate run report.
 
-## 관련 1차 자료
+## Primary sources
 
 - Brandt, Brannick, Kahl, Livshits, *Bootstrap AMG*: https://doi.org/10.1137/090752973
 - *Bootstrap Algebraic Multigrid: Status Report, Open Problems, and Outlook*: https://arxiv.org/abs/1406.1819
 - Kahl & Rottmann, *Least Angle Regression Coarsening in Bootstrap Algebraic Multigrid*: https://arxiv.org/abs/1802.00595
 - Greenfeld et al., *Learning to Optimize Multigrid PDE Solvers*: https://proceedings.mlr.press/v97/greenfeld19a.html
 
-이 구현은 위 접근들의 일부 구성 원리를 사용한다. Coarsening 변경이나
-논문의 전체 실험·성능을 재현한 것으로 표시하지 않는다.
+This implementation uses selected principles from the works above. It retains the existing
+coarsening scheme. Its scope does not include reproducing the full experiments or performance
+reported in those papers.

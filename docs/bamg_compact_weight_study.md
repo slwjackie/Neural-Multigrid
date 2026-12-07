@@ -73,6 +73,16 @@ python scripts/run_v6_7_bamg_study.py run \
 기존 가중치로 시작하려면 최초 `run`에
 `--init-weight artifacts/bamg_research_q1/deployment_terminal.pt`를 추가한다.
 
+### 후속 CNN 실험을 위한 체크포인트 확정
+
+검증이 완료되고 기준을 통과한 모델이 선택되면, 같은 출력 디렉터리에서 다음 명령을 실행한다.
+
+```bash
+python scripts/run_v6_7_bamg_study.py freeze --output artifacts/bamg_compact_warm612_q1
+```
+
+이 명령은 후속 CNN 실험에 필요한 `data/research_freeze.json`을 해당 출력 디렉터리에 생성한다.
+
 ## 잔차 미세조정과 중간 warm 모델 선택
 
 본실험의 각 uniform/terminal 학습은 같은 지도학습 모델에서 독립적으로 시작한다.
